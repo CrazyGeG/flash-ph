@@ -34,23 +34,83 @@ from flash_ph.rips import RipsFiltration
 # ---------------------------------------------------------------------------
 
 # Entries added per edge before 'auto' switches to giotto-ph. Random clouds in
-# 5 to 50 dimensions needed fewer than 60.
+# 5 to 50 dimensions needed fewer than 60 before rows were dropped.
 _MAX_WORK_PER_EDGE = 200
-# Triangles per edge above which 'auto' leaves a dense graph to giotto-ph.
-_MAX_TRIANGLES_PER_EDGE = 40
-# Peak device memory of the native H1 reducer.
-_BYTES_PER_TRIANGLE = 300
+# Triangles scanned at once on CUDA. Only possible pivots are kept.
+_TILE_ROWS = 1 << 24
+# Peak device memory of the coboundary table.
+_BYTES_PER_ROW = 200
 
 
-def _triangle_budget(device: torch.device) -> int:
-    """Triangles that fit in free device memory, at least the default limit."""
-    if device.type != 'cuda':
-        return MAX_TRIANGLES
+def _row_budget(device: torch.device) -> int:
+    """Rows of the coboundary table that fit in free device memory."""
     cached = torch.cuda.memory_reserved(device) - torch.cuda.memory_allocated(device)
     free = torch.cuda.mem_get_info(device)[0] + cached
-    # Cofacet offsets are int32.
-    largest = torch.iinfo(torch.int32).max // 3
-    return max(MAX_TRIANGLES, min(largest, free // _BYTES_PER_TRIANGLE))
+    return min(torch.iinfo(torch.int32).max, free // _BYTES_PER_ROW)
+
+
+def _possible_pivots(filt: RipsFiltration) -> Tensor:
+    """Triangles that may end an H1 class, as sorted (last edge, vertex) keys.
+
+    Let ij be the last edge of triangle ijx, and let y < x be another vertex of
+    its link. If edge xy comes before ij, tetrahedron ijxy writes the boundary
+    of ijx as the sum of those of ijy, ixy and jxy. All three come earlier, and
+    a coboundary that contains ijx contains one of them. Its first triangle, the
+    pivot, is therefore never ijx. The first triangle of each link remains.
+
+    Koyama et al. (arXiv:2307.16333, Theorem 4.1) keep one triangle for each
+    connected component of the link. This test keeps those and a few more.
+    """
+    from flash_ph.kernels.links import Links
+
+    links = Links(filt)
+    return torch.cat([links.empty] + [
+        tile.triangles[tile.first() < 0] for tile in links.tiles(_TILE_ROWS)
+    ])
+
+
+def _reduce_possible_pivots(filt: RipsFiltration, mst_idx: Tensor, max_work: int):
+    """H1 diagram on CUDA, or None if a limit is hit.
+
+    Rows that cannot hold a pivot are left out of the coboundary matrix. Each
+    working column keeps its first nonzero row, so all pairs stay the same.
+    """
+    from flash_ph import _numba_utils
+    from flash_ph._bit_tree import reduce_columns
+    from flash_ph.gpu_pairs import Boundaries
+
+    keys = _possible_pivots(filt)
+    E, R, device = filt.edge_i.numel(), keys.numel(), keys.device
+    if R > _row_budget(device):
+        return None
+    last = keys >> 32
+    row = torch.arange(R, device=device)
+    entries = (Boundaries(filt).triangles(keys) << 32 | row[:, None]).flatten()
+    entries = entries.sort().values
+    offsets = torch.searchsorted(entries, torch.arange(E + 1, device=device) << 32)
+
+    # An edge with a nonempty link is apparent. Its pivot is the first triangle.
+    first = torch.ones(R, dtype=torch.bool, device=device)
+    first[1:] = last[1:] != last[:-1]
+    owner = torch.where(first, last, -1).int()
+    births = torch.ones(E, dtype=torch.bool, device=device)
+    births[mst_idx] = False
+    births[last] = False
+    births = births.nonzero()[:, 0].flip(0)
+
+    pivots, status = reduce_columns(
+        births.cpu().numpy(), offsets.cpu().numpy(), entries.int().cpu().numpy(),
+        owner.cpu().numpy(), max_work, _numba_utils.MAX_POOL_ENTRIES,
+    )
+    if status:
+        return None
+    pivots = torch.from_numpy(pivots).to(device)
+    finite = pivots >= 0
+    birth = filt.edge_dist[births]
+    death = torch.full_like(birth, float('inf'))
+    death[finite] = filt.edge_dist[last[pivots[finite]]]
+    h1 = torch.stack([birth, death], dim=1)[birth < death]
+    return h1[h1[:, 0].argsort(stable=True)]
 
 
 def _ranked_triangles(filt: RipsFiltration, **limits):
@@ -398,7 +458,8 @@ def rips_h1_gpu_native(
 
     Uses cohomology reduction: columns = edges, cofacets = triangles.
     Pre-computes apparent pairs on GPU, then reduces the residual columns on
-    the CPU, within a work limit if ``backend`` is ``'auto'``.
+    the CPU, within a work limit if ``backend`` is ``'auto'``. Diagrams on CUDA
+    leave out triangles that can never be pivots.
 
     Parameters
     ----------
@@ -408,7 +469,8 @@ def rips_h1_gpu_native(
     max_edge_length : float — threshold for giotto-ph fallback
     device : torch.device
     backend : str
-        ``'auto'`` (default) — limit the triangle count and the residual work.
+        ``'auto'`` (default) — limit the residual work, and the triangle count
+        on CPU.
         ``'gpu'`` — always use the native reducer, without a work limit.
         ``'giotto'`` — always use giotto-ph C++ reduction.
     return_all_pairs : bool
@@ -441,16 +503,22 @@ def rips_h1_gpu_native(
     E = filt.edge_i.shape[0]
     edge_i = filt.edge_i
     edge_j = filt.edge_j
+    max_work = (_MAX_WORK_PER_EDGE * E if backend == 'auto'
+                else torch.iinfo(torch.int64).max)
+
+    if edge_i.is_cuda and not return_all_pairs:
+        h1 = _reduce_possible_pivots(filt, mst_idx, max_work)
+        if h1 is None:
+            if backend == 'gpu':
+                raise MemoryError("Native reduction exceeds the available memory")
+            return fallback()
+        return h1
 
     # Reuse the count pass on CUDA and in the high-degree Numba path.
     # A collapsed graph cannot supply identities on the original complex.
     # The explicit CPU reducer has no fallback, so host memory is its only bound.
-    if backend == 'gpu' and edge_i.device.type == 'cpu':
-        budget = torch.iinfo(torch.int64).max
-    else:
-        budget = _triangle_budget(edge_i.device)
-    if backend == 'auto':
-        budget = min(budget, max(MAX_TRIANGLES, _MAX_TRIANGLES_PER_EDGE * E))
+    unlimited = backend == 'gpu' and edge_i.device.type == 'cpu'
+    budget = torch.iinfo(torch.int64).max if unlimited else MAX_TRIANGLES
     try:
         triangles, tri_max_rank, tri_sort_perm = _ranked_triangles(
             filt, max_triangles=budget)
@@ -531,7 +599,7 @@ def rips_h1_gpu_native(
         result = _reduce_diagram(
             cofacet_offsets, cofacet_ranks, skip_mask, is_apparent,
             col_ranks[is_apparent], ap_pivots, rank_to_filt,
-            _MAX_WORK_PER_EDGE * E if backend == 'auto' else torch.iinfo(torch.int64).max,
+            max_work,
         )
         if result is None:
             if backend == 'gpu':

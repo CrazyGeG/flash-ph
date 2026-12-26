@@ -157,10 +157,12 @@ The intersection $N(i) \cap N(j)$ is computed via merge of sorted adjacency list
 
 ### Stage 3b: GPU Apparent Pair Pre-Detection
 
-The native H1 reduction builds a list of incident triangle ranks for
-each edge, sorted in ascending order. For each edge outside the forest,
-it takes the first incident triangle and compares the triangle's maximum
-edge rank with the edge's own rank. Every match is an apparent pair.
+The CPU reducer builds a list of incident triangle ranks for each edge,
+sorted in ascending order. For each edge outside the forest, it takes the
+first incident triangle and compares the triangle's maximum edge rank with
+the edge's own rank. Every match is an apparent pair. CUDA diagrams need no
+such list: an edge is apparent exactly if it closes a triangle when it
+enters, and its pivot is the first of these triangles.
 
 The standalone H1 apparent query can skip triangle enumeration. For a
 fixed edge uv, find the first common neighbour w for which both uw and vw
@@ -189,7 +191,32 @@ For each edge e outside the forest that is not apparent (in reverse filtration o
         e is an essential feature (never killed)
 ```
 
-For diagrams, the working column is a bit set over all triangles under a
+**Rows that cannot hold a pivot.** Let ij be the last edge of triangle ijx, and
+let y < x be another common neighbour of i and j by earlier edges. If edge xy
+also comes before ij, tetrahedron ijxy gives
+
+$$\partial(ijx) = \partial(ijy) + \partial(ixy) + \partial(jxy),$$
+
+and the three triangles on the right all come before ijx. A working column is
+the coboundary of a set of edges, so its entry at ijx is the sum of its entries
+at those three. If ijx is in the column, so is an earlier triangle. The pivot is
+the earliest one and therefore never ijx. Leaving out this row changes no step
+of the reduction.
+
+Applied along a path, the argument shows that one triangle per connected
+component of the link is enough. This is Theorem 4.1 of Koyama, Mémoli, Robins
+and Turner ([arXiv:2307.16333](https://arxiv.org/abs/2307.16333)). The CPU
+programs PCPH and ASAph use the components as well. CUDA diagrams here only test
+single neighbours. That keeps some more rows, but the test is one scan that
+stops at the first such y, the same that finds apparent H2 births in explicit
+queries.
+
+Triangles are enumerated in tiles of about 16.8 million, and only the remaining
+rows are kept. For 29,339 conformations of a ring of 11 atoms with 2.2 million
+edges, 3.2 of 46.8 million triangles remain. The reduction takes 0.36 s instead
+of 4.2 s, and the peak GPU memory of the H1 request falls from 11.1 to 0.7 GB.
+
+For diagrams, the working column is a bit set over the rows under a
 64-ary tree of occupancy words (Bauer, Kerber, Reininghaus and Wagner, PHAT).
 An XOR flips one bit per entry of the added column, and finding the pivot reads
 one word per tree level. The working column is never merged or copied during
@@ -201,9 +228,9 @@ Apparent columns never change. The reduction therefore has two steps:
 1. Each remaining column adds apparent columns until its pivot belongs to none. Columns are independent here and run on up to 16 threads.
 2. One thread goes through the results in reverse filtration order and resolves pivots that two columns share, again with apparent columns where needed.
 
-Step 2 dominates. On seven inputs with 2,000 to 50,000 points, step 1 took 2 to
-11% of the reduction time on 16 threads. The threads shortened the whole
-reduction by 10 to 22%.
+Step 2 dominates. On seven inputs with 2,000 to 50,000 points, step 1 took 3 to
+21% of the reduction time on 16 threads. The threads shortened the whole
+reduction by at most 20%.
 
 An apparent edge is the latest face of its triangle, so it enters after the
 edges of any working column that holds the triangle. Step 1 therefore only adds
@@ -212,9 +239,9 @@ the same for any number of threads.
 
 The cost depends on the topology and no static metric predicts it. `auto`
 therefore stops once it has added more than 200 entries per edge of the graph,
-checked after each added column, and reduces the collapsed graph with giotto-ph. It does the same above the larger of
-10,000,000 triangles and 40 per edge, and if the triangles do not fit in free GPU memory.
-The limit counts work, not time, so the choice is reproducible.
+checked after each added column, and reduces the collapsed graph with giotto-ph.
+The limit counts work, not time, so this choice is reproducible. `auto` does the
+same if the remaining rows do not fit in free GPU memory, at 200 bytes per row.
 
 CPU simplex-pair queries keep the merge-based Numba reducer, which combines
 sorted supports by symmetric difference. It has no work limit, but raises
@@ -255,8 +282,9 @@ graph, of at least 1,024 edges except for the last:
 
 The diagrams are exact, but the collapsed graph can keep more edges than
 the serial result. Graphs with at most 512 edges form a single block and
-are not collapsed. Graphs with a vertex degree above 2,048 skip the kernel
-and use giotto-ph's own collapse.
+are not collapsed. Graphs with a vertex degree above 2,048 skip the kernel.
+H1 requests then use Stage 3c on the original graph, and H1 + H2 requests use
+giotto-ph's own collapse.
 
 For H1, `auto` sorts the surviving edges by their new values and uses Stage 3c.
 For H1 + H2, and if Stage 3c exceeds a limit, the surviving edges form a COO
@@ -363,13 +391,15 @@ Where:
 - Boruvka MST has $O(E)$ parallelism per round
 - Parallel edge collapse leaves the reduction a much smaller graph when many edges are dominated
 
-**Loses** (dense regime, density > 40%, or high-dimensional random data where few edges collapse):
+**Loses** (H1 + H2 in the dense regime, density > 40%, or on high-dimensional random data where few edges collapse):
 - Column reduction becomes the bottleneck: $O(E_{res} \cdot \bar{c})$
 - $\bar{c}$ grows with density (longer XOR chains)
-- The CPU reduction is the same in flash-ph and ripser
+- giotto-ph reduces these columns on one CPU thread
 - GPU preprocessing overhead (kernel launches, data transfers) adds latency with little benefit
 
-**Crossover**: at ~30% edge density, the GPU preprocessing advantage is fully consumed by the column reduction cost. Above this, CPU methods with optimized BLAS win.
+H1 requests leave out most rows (Stage 3c). On dense graphs, edge collapse and triangle enumeration then take most of the time.
+
+**Crossover** for H1 + H2: at ~30% edge density, the GPU preprocessing advantage is fully consumed by the column reduction cost. Above this, CPU methods with optimized BLAS win.
 
 ## 5. Correctness Guarantees
 
@@ -410,15 +440,17 @@ use at most **8 MiB plus 8 bytes**. This bound excludes framework scratch
 space, inputs, outputs and downstream allocations.
 
 The edge list and CSR adjacency require $O(n+E)$ storage. Native H1
-enumeration also stores four int32 arrays of length $T$ and a cofacet
-table with $3T$ entries. Explicit CUDA reduction has additional costs for
-sparse supports, simplex keys and requested outputs.
+diagrams on CUDA hold one tile of triangles at a time, at 12 bytes each,
+and then a table with three entries per remaining row (Stage 3c). The CPU
+reducer stores four int32 arrays of length $T$ and a cofacet table with
+$3T$ entries. Explicit CUDA reduction has additional costs for sparse
+supports, simplex keys and requested outputs.
 
 ### CPU Memory
 
 The giotto-ph handoff stores $O(n+E)$ COO entries, including the diagonal.
 The accumulated output of native H1 reduction scales with the number of
-residual columns. The diagram reducer also needs about one bit per triangle
+residual columns. The diagram reducer also needs about one bit per row
 for its working column, plus a pool for reduced columns that grows on demand.
 If the pool exceeds its capacity, `auto` falls back to giotto-ph and the other
 modes raise `MemoryError`.
@@ -488,7 +520,7 @@ For large-scale manifold data where global topology matters, use the **Flood com
 #### Hard Constraints
 
 1. **H2 vertex limit**: $n < 65{,}536$ (16-bit packing in int64 keys). Does not apply to H0/H1.
-2. Native H1 triangle enumeration checks its internal `max_triangles` limit before allocating the output arrays. This applies to the internal reducer on CUDA, its `auto` mode on CPU and the Numba fallback for degrees above 4,096. On CUDA the limit follows free memory at 300 bytes per triangle, and is at least 10,000,000. On CPU it is 10,000,000. The explicit CPU reducer, including simplex-pair queries, has no triangle limit, but raises `MemoryError` if stored columns exceed 100 million entries. The CUDA link scanner and giotto-ph follow separate paths.
+2. Native H1 diagrams on CUDA have no triangle limit. The rows that remain after Stage 3c need about 170 bytes each at the peak, and `auto` falls back to giotto-ph if 200 bytes per row exceed the free memory. The `auto` mode of the CPU reducer checks a limit of 10,000,000 triangles before it allocates its table. The explicit CPU reducer, including simplex-pair queries, has no triangle limit, but raises `MemoryError` if stored columns exceed 100 million entries. The CUDA link scanner and giotto-ph follow separate paths.
 3. CSR adjacency uses signed int32 offsets and requires $2E \leq 2^{31}-1$. Available memory can impose a tighter limit.
 
 ## 7. Historical roofline analysis (A100-80GB, automatic backend)
@@ -721,7 +753,16 @@ flash-ph runs its own exact parallel version on CUDA (Stage 4). CPU diagrams use
 
 - Boissonnat, J.-D. and Pritam, S. "Edge Collapse and Persistence of Flag Complexes." *SoCG*, 2020.
 
-### 8.5 SpecSeq++ (JPDC 2025)
+### 8.5 Reduced Vietoris–Rips Filtration (Koyama et al., 2023)
+
+For each edge, takes the common neighbours joined to both ends by earlier edges (the lune) and keeps one triangle per connected component. Theorem 4.1 shows that degree-1 persistence stays the same, and an appendix treats higher degrees. The authors' CPU implementation is EuclideanPH1.
+
+flash-ph uses this rule in two places. Automatic CUDA H1 diagrams leave out coboundary rows after a test of single neighbours (Stage 3c), and explicit H2 queries use the components.
+
+- Koyama, M. A., Mémoli, F., Robins, V., and Turner, K. "Computation of degree-1 persistent homology on larger point-clouds using the Reduced Vietoris-Rips filtration." [arXiv:2307.16333](https://arxiv.org/abs/2307.16333), 2023, revised 2026.
+- Koyama, M. A., Robins, V., and Turner, K. "The distilled Vietoris Rips filtration for persistent homology and a new memory efficient algorithm." [arXiv:2412.07805](https://arxiv.org/abs/2412.07805), 2024.
+
+### 8.6 SpecSeq++ (JPDC 2025)
 
 The first fully GPU-parallelized *explicit* boundary matrix reduction. Uses spectral sequence decomposition to partition the boundary matrix into blocks with dynamic load balancing. Reports **62-88x average speedup** (up to 775x peak) over serial reduction.
 
@@ -729,7 +770,7 @@ This is the most promising complement to flash-ph: SpecSeq++ parallelizes the *r
 
 - Li, Q., Huang, Z., Chen, Y., Hu, D., Dai, Z., Yu, M., and Liu, Z. "SpecSeq++: A high parallel boundary matrix reduction to support real large-scale point clouds." *JPDC*, Vol. 198, 2025.
 
-### 8.6 Sparse Rips Approximations (Sheehy, 2013; Cavanna et al., 2015)
+### 8.7 Sparse Rips Approximations (Sheehy, 2013; Cavanna et al., 2015)
 
 Constructs an $O(n)$-size filtered complex whose persistence diagram $(1+\epsilon)$-approximates the full Rips filtration. Uses greedy permutations and growing/shrinking balls. The constant depends on doubling dimension.
 
@@ -738,20 +779,20 @@ Constructs an $O(n)$-size filtered complex whose persistence diagram $(1+\epsilo
 - Sheehy, D. "Linear-Size Approximations to the Vietoris-Rips Filtration." *DCG*, 2013.
 - Cavanna, N., Jahanseir, M., and Sheehy, D. "A Geometric Perspective on Sparse Filtrations." *CCCG*, 2015. arXiv:1506.03797.
 
-### 8.7 Flood Complex (NeurIPS 2025)
+### 8.8 Flood Complex (NeurIPS 2025)
 
 Computes PH on millions of points by flooding a Delaunay triangulation of a small landmark subset. GPU-accelerated via PyTorch. Scales to $n > 10^6$ in 3D. flash-tda (the parent project) implements the Flood complex as `flood_persistence`.
 
 - Graf, F., Pellizzoni, P., Uray, M., Huber, S., and Kwitt, R. "The Flood Complex: Large-Scale Persistent Homology on Millions of Points." *NeurIPS*, 2025. arXiv:2509.22432.
 
-### 8.8 Differentiable PH — TopologyLayer, torchph
+### 8.9 Differentiable PH — TopologyLayer, torchph
 
 TopologyLayer and torchph support backpropagation through persistence diagrams. flash-ph accepts tensors with `requires_grad=True` and computes diagrams, simplex pairs, decompositions and threshold estimates with autograd disabled. These outputs provide no gradient path to the input.
 
 - Brüel-Gabrielsson, R. et al. "A Topology Layer for Machine Learning." *AISTATS*, 2020.
 - Hofer, C. et al. "torchph: PyTorch extensions for persistent homology."
 
-### 8.9 Summary: Where flash-ph Sits
+### 8.10 Summary: Where flash-ph Sits
 
 | Technique | Ripser | Ripser++ | giotto-ph | SpecSeq++ | Sparse Rips | flash-ph |
 |-----------|--------|----------|-----------|-----------|-------------|----------|

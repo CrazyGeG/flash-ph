@@ -135,8 +135,8 @@ def _rips_h1h2_giotto(filt, n, max_dim, max_edge_length, device, mst_idx=None):
     The C++ reduction runs on one thread. With giotto-ph 0.2.4, 8 or more
     threads occasionally lose intervals on large sparse inputs.
 
-    With ``mst_idx`` given and ``max_dim=1``, a graph collapsed on CUDA goes to
-    the native H1 reducer first. Graphs that giotto-ph cannot index stay on CUDA.
+    With ``mst_idx`` given and ``max_dim=1``, CUDA graphs go to the native H1
+    reducer first. Graphs that giotto-ph cannot index stay on CUDA.
     """
     if mst_idx is not None and max_dim == 1 and n > _GIOTTO_MAX_H1_VERTICES:
         touched = int((filt.vert_adj_ptr.diff() > 0).sum())
@@ -158,18 +158,20 @@ def _rips_h1h2_giotto(filt, n, max_dim, max_edge_length, device, mst_idx=None):
         if result is not None:
             edge_i, edge_j, dist = result
             collapsed = True
-            if mst_idx is not None and max_dim == 1:
-                from flash_ph.reduce_h1_gpu import rips_h1_gpu_native
+        if mst_idx is not None and max_dim == 1:
+            from flash_ph.reduce_h1_gpu import rips_h1_gpu_native
 
-                with torch.cuda.device(edge_i.device):
-                    small = _sorted_filtration(edge_i, edge_j, dist, n)
-                    forest = spanning_forest(small.edge_i, small.edge_j, n)
-                    return [rips_h1_gpu_native(
-                        small, n, forest, max_edge_length, device,
-                        fallback=lambda: _giotto_diagrams(
-                            *result, n, 1, max_edge_length, device, collapse=False,
-                        )[0],
-                    )]
+            with torch.cuda.device(edge_i.device):
+                if collapsed:
+                    filt = _sorted_filtration(edge_i, edge_j, dist, n)
+                    mst_idx = spanning_forest(filt.edge_i, filt.edge_j, n)
+                return [rips_h1_gpu_native(
+                    filt, n, mst_idx, max_edge_length, device,
+                    fallback=lambda: _giotto_diagrams(
+                        edge_i, edge_j, dist, n, 1, max_edge_length, device,
+                        collapse=not collapsed,
+                    )[0],
+                )]
     return _giotto_diagrams(
         edge_i, edge_j, dist, n, max_dim, max_edge_length, device,
         collapse=not collapsed,
@@ -267,8 +269,8 @@ def rips_persistence(
     backend : str
         Higher-dimensional reduction on CUDA. ``'auto'`` (default) and
         ``'giotto'`` collapse edges on the GPU, then reduce with giotto-ph.
-        If few edges collapse, ``'auto'`` H1 uses the native reducer instead.
-        It also skips long edges once they cannot change H1.
+        For H1 alone, ``'auto'`` uses the native reducer instead and skips
+        long edges once they cannot change the diagram.
         Use ``'gpu'`` for Triton link scans and sparse GPU reduction
         through H2. CPU diagrams use giotto-ph throughout.
 

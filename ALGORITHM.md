@@ -196,11 +196,14 @@ one word per tree level. The working column is never merged or copied during
 the reduction. Apparent columns are read directly from the cofacet table, so
 only the other columns are stored.
 
-Most additions use apparent columns, which never change. The reduction therefore
-has two steps:
+Apparent columns never change. The reduction therefore has two steps:
 
 1. Each remaining column adds apparent columns until its pivot belongs to none. Columns are independent here and run on up to 16 threads.
-2. One thread goes through the results in reverse filtration order and resolves pivots that two columns share.
+2. One thread goes through the results in reverse filtration order and resolves pivots that two columns share, again with apparent columns where needed.
+
+Step 2 dominates. On seven inputs with 2,000 to 50,000 points, step 1 took 2 to
+11% of the reduction time on 16 threads. The threads shortened the whole
+reduction by 10 to 22%.
 
 An apparent edge is the latest face of its triangle, so it enters after the
 edges of any working column that holds the triangle. Step 1 therefore only adds
@@ -343,7 +346,7 @@ tied, also at the cutoff.
 | Triangle enumeration | implicit | $O(E \cdot \bar{d})$ parallel | GPU parallel |
 | Apparent pairs | $O(E)$ serial | $O(E)$ GPU scatter/search | GPU-parallel |
 | Edge collapse | — | one Triton program per edge, about 64 blocks | GPU parallel |
-| Reduction | $O(E_{res} \cdot \bar{c})$ | multithreaded on the collapsed graph (H1), giotto-ph (H1 + H2) | Fewer columns, parallel for H1 |
+| Reduction | $O(E_{res} \cdot \bar{c})$ | native on the collapsed graph (H1), giotto-ph (H1 + H2) | Fewer and shorter columns |
 
 Where:
 - $B$ = block size for edge enumeration (32)

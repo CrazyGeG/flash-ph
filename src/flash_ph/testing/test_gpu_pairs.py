@@ -135,7 +135,7 @@ def test_gpu_public_dispatch(monkeypatch):
 
     monkeypatch.setattr("flash_ph.persistence._rips_h1h2_giotto", unexpected)
     monkeypatch.setattr("flash_ph.decomposition._cliques", unexpected)
-    monkeypatch.setattr("flash_ph.reduce_h1_gpu.rips_h1_gpu_native", unexpected)
+    monkeypatch.setattr("flash_ph.rips_h1.rips_h0_h1", unexpected)
     points = torch.cat([torch.eye(3), -torch.eye(3)]).cuda()
     obj = RipsComplex(points, 1.5)
     obj.compute_persistence(max_dim=2, backend="gpu")

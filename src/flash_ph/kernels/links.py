@@ -158,10 +158,6 @@ class Links:
         counts = self._run(3, first, limit)
         return limit, self._tiles(counts, tile_rows)
 
-    def tiles(self, tile_rows):
-        """Stream all triangles in edge-aligned tiles, in filtration order."""
-        return self._tiles(self._run(1), tile_rows)
-
     def _tiles(self, counts, tile_rows):
         ptr = self.empty.new_zeros(self.rows + 1)
         torch.cumsum(counts, 0, dtype=torch.long, out=ptr[1:])

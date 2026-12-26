@@ -5,9 +5,9 @@ Adding a column flips one bit per entry and usually touches one or two words.
 Finding the pivot reads one word per level, so long columns are never
 merged or copied while they are being reduced.
 
-Most additions use unreduced columns, which never change. Each column first
-takes all of those on its own, in parallel. Additions between reduced columns
-follow in order on one thread.
+Unreduced columns never change, so each column can add them on its own until
+its pivot belongs to a reduced column. This first step runs in parallel, but it
+is the smaller part of the work. The rest follows in order on one thread.
 """
 from __future__ import annotations
 

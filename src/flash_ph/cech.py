@@ -13,10 +13,10 @@ from __future__ import annotations
 
 from contextlib import contextmanager
 
-import numpy as np
 import torch
 from torch import Tensor
 
+from flash_ph._h1_pairs import cancel_pairs, killing_triangles
 from flash_ph.boruvka import spanning_forest
 from flash_ph.persistence import _sort_diagram
 from flash_ph.rips import _as_points
@@ -49,12 +49,6 @@ def _ball_values(longest: Tensor, a: Tensor, b: Tensor) -> Tensor:
     value = 2 * low * high * longest / (2 * low * high - t * t / 2)
     value = torch.where(t > 0, value, longest)
     return torch.maximum(longest, value.nan_to_num(0.0))
-
-
-def _odd(entries: Tensor) -> Tensor:
-    """Cancel equal entries in pairs."""
-    entries, count = entries.unique(return_counts=True)
-    return entries[count % 2 == 1]
 
 
 def _bands(D: Tensor, value: Tensor):
@@ -147,8 +141,8 @@ def _critical_boundary(i, j, inner, rank, sides):
         moves = inner[edge] >= 0
         done.append(active[~moves])
         base, edge = (active - edge)[moves], edge[moves]
-        active = _odd(torch.cat((base + first[edge], base + second[edge])))
-    return _odd(torch.cat(done))
+        active = cancel_pairs(torch.cat((base + first[edge], base + second[edge])))
+    return cancel_pairs(torch.cat(done))
 
 
 def _check_capacity(edges: int, triangles: int = 0) -> None:
@@ -159,40 +153,10 @@ def _check_capacity(edges: int, triangles: int = 0) -> None:
 
 
 def _h1_bars(births, values, boundary, E, ball):
-    """Pair ``births`` (edge ranks, ascending) by cohomology over Z/2."""
-    from flash_ph._bit_tree import reduce_columns
-
-    B, T, device = births.numel(), ball.numel(), births.device
-    column = torch.full((E,), -1, dtype=torch.long, device=device)
-    column[births] = torch.arange(B, device=device)
-    # Forest edges are paired in H0, so their rows can be dropped.
-    index = column[boundary % E]
-    keep = index >= 0
-    entries = (index[keep] * T + (boundary // E)[keep]).sort().values
-    index, rows = entries // max(T, 1), entries % max(T, 1)
-    offsets = torch.searchsorted(entries, torch.arange(B + 1, device=device) * T)
-
-    # Apparent pairs: the earliest coface of an edge has it as latest face.
-    latest = torch.full((T,), -1, dtype=torch.long, device=device)
-    latest.scatter_reduce_(0, rows, index, reduce="amax")
-    start = offsets[:-1]
-    first = torch.full((B,), -1, dtype=torch.long, device=device)
-    some = offsets[1:] > start
-    first[some] = rows[start[some]]
-    apparent = some & (latest[first.clamp_min(0)] == torch.arange(B, device=device)) \
-        if T else some
-    owner = torch.full((T,), -1, dtype=torch.long, device=device)
-    owner[first[apparent]] = apparent.nonzero()[:, 0]
-    rest = (~apparent).nonzero()[:, 0].flip(0)
-    pivots, status = reduce_columns(
-        rest.cpu().numpy(), offsets.cpu().numpy(), rows.int().cpu().numpy(),
-        owner.cpu().numpy(), np.iinfo(np.int64).max, np.iinfo(np.int64).max,
-    )
-    if status:
-        raise MemoryError("Čech H1 reduction exceeded its storage limit")
-    first[rest] = torch.from_numpy(pivots).to(device)
+    """Pair ``births`` (edge ranks, ascending) with triangles of values ``ball``."""
+    killer = killing_triangles(births, boundary, E, len(ball))
     deaths = torch.full_like(values, torch.inf)
-    deaths[first >= 0] = ball[first[first >= 0]]
+    deaths[killer >= 0] = ball[killer[killer >= 0]]
     return torch.stack((values, deaths), dim=1)
 
 

@@ -53,33 +53,27 @@ Before column reduction, the complex can be simplified by **edge collapse**: rem
 
 ## 3. flash-ph Pipeline: GPU Acceleration
 
-The automatic CUDA diagram pipeline runs edge enumeration, forest construction and edge collapse on the GPU. H1 is then reduced natively, with apparent pairs on the GPU and the other columns on the CPU. H1 + H2 requests use giotto-ph on the collapsed graph. Explicit GPU queries use the original graph and the sparse column operations described in Section 8.
+The automatic CUDA pipeline enumerates and sorts the edges on the GPU. H1 requests then keep only the few triangles that can end a class and reduce a small matrix on the CPU. H1 + H2 requests collapse edges on the GPU and use giotto-ph. Explicit GPU queries use the original graph and the sparse column operations described in Section 8.
 
 ```
-                    ┌─────────────────────────────────┐
+                    ┌──────────────────────────────────┐
                     │        Point Cloud (GPU)         │
-                    └──────────────┬──────────────────┘
-                                   │
-                    ┌──────────────▼──────────────────┐
+                    └────────────────┬─────────────────┘
+                                     │
+                    ┌────────────────▼─────────────────┐
          Stage 1    │   Triton Edge Kernel             │  O((n/B)²) tiles
                     │   threshold: dist < ε            │  sparse output
                     │   → E edges, CSR adjacency       │
-                    └──────────────┬──────────────────┘
-                                   │
-                    ┌──────────────▼──────────────────┐
-         Stage 2    │   GPU Boruvka MST                │  O(log n) selection rounds
-                    │   parallel union-find            │  → H0 diagram
-                    └──────────────┬──────────────────┘
-                                   │
-                    ┌──────────────▼──────────────────┐
-         Stage 4    │   Triton Edge Collapse           │  blocks of descending
-                    │   exact, parallel within a block │  edge rank
-                    └──────────────┬──────────────────┘
-                                   │
-                    ┌──────────────▼──────────────────┐
-                    │   H1: native reducer (GPU + CPU) │  → H1 diagram
-                    │   H1 + H2: giotto-ph (CPU)       │  → H1, H2 diagrams
-                    └─────────────────────────────────┘
+                    └───────┬──────────────────┬───────┘
+                         H1 │                  │ H1 + H2
+          ┌─────────────────▼───────┐  ┌───────▼─────────────────┐
+ Stage 3  │ Links of all edges      │  │ Borůvka forest → H0     │  Stage 2
+          │ → critical triangles    │  │ Triton Edge Collapse    │  Stage 4
+          └─────────────────┬───────┘  └───────┬─────────────────┘
+          ┌─────────────────▼───────┐  ┌───────▼─────────────────┐
+          │ Small matrix (CPU)      │  │ giotto-ph (CPU)         │
+          │ → H0, H1 diagrams       │  │ → H1, H2 diagrams       │
+          └─────────────────────────┘  └─────────────────────────┘
 ```
 
 ### Stage 1: GPU Edge Enumeration
@@ -105,6 +99,8 @@ each edge in both endpoint rows, with neighbours sorted by vertex index.
 Diagram queries on graphs of up to 524,288 edges copy the ranked edges to the host
 and run Kruskal's algorithm there. Ranks are unique, so the forest is the same.
 Larger graphs and CUDA pair queries use the device algorithm below.
+Automatic H1 requests only pass on edges that close no triangle when they
+enter (Stage 3). All forest edges are among them.
 
 Each component nominates its lowest-ranked crossing edge. Unique ranks
 make the distinct nominations a forest. In any proposed cycle, the
@@ -132,37 +128,84 @@ contractions run together. At singleton ranges the larger representative
 dies at that edge. If every larger endpoint is distinct, the algorithm
 can assign those deaths directly.
 
-### Stage 3a: Triton Triangle Enumeration
+### Stage 3: H1 from Critical Triangles (Automatic CUDA Diagrams)
 
-**Problem**: enumerate all triangles in the Rips complex with their maximum edge rank.
+**Which triangles matter.** The link of edge $ab$ is the graph of the common
+neighbours of $a$ and $b$ by earlier edges, joined by the earlier edges among
+them. A vertex $x$ of the link is a triangle $abx$ with last edge $ab$. It
+enters at the same value as $ab$.
 
-**Algorithm**: CSR merge-intersection. For each edge $(i,j)$:
+1. **Empty link.** $ab$ joins two components or starts an H1 class.
+2. **First triangle.** Otherwise $ab$ is paired with $abx$ for one vertex $x$ of
+   the link. This pair has length zero. In every later boundary,
+   $\partial(abx)$ replaces $ab$ by the earlier edges $ax + xb$.
+3. **Same component.** If edge $xy$ is in the link, tetrahedron $abxy$ gives
+   $\partial(aby) = \partial(abx) + \partial(axy) + \partial(bxy)$. The last two
+   triangles come before $ab$. Along a path in the link, the same follows for
+   every vertex of a component, so their triangles end nothing.
+4. **Further components.** One critical triangle for each component without $x$
+   may end a class.
 
-```
-For each edge (i,j):
-    N(i) = neighbors of i (from CSR adjacency)
-    N(j) = neighbors of j (from CSR adjacency)
-    Triangles = {(i,j,k) : k ∈ N(i) ∩ N(j), k > j}
-```
+Rule 3 is Theorem 4.1 of Koyama, Mémoli, Robins and Turner
+([arXiv:2307.16333](https://arxiv.org/abs/2307.16333)). The CPU programs PCPH and
+ASAph use it as well. It needs a total order of the edges, but no metric. Ties
+are broken by edge rank.
 
-The intersection $N(i) \cap N(j)$ is computed via merge of sorted adjacency lists — a classic CSR operation.
+**Searching the links.** One Triton program per edge finds the components. Its
+lanes hold the earlier neighbours of the end that has fewer of them, nearest
+first. Binary searches in sorted neighbour lists decide which lanes are joined
+to a given vertex. The search starts at the vertex $x$ whose longer edge to $a$
+or $b$ is shortest. It usually sees most of the link, so few steps are needed.
+Edges are grouped by list length, from 32 to 16,384 lanes.
 
-**Triton implementation**:
-- BLOCK_E=128 edges per Triton program
-- Masked neighbour loads from the two adjacency rows
-- Merge-intersection via two-pointer scan
-- Outputs: triangle vertices $(v_0, v_1, v_2)$ and max edge rank
+**Dense graphs.** Without a cutoff, links have up to $n - 2$ vertices, but almost
+all are connected. For up to 32,768 points, rows of adjacency bits prove this
+without lists. The edges are cut into ranges that each add 4% to the graph. For
+an edge between graphs $G_0 \subset G_1$, common neighbours in $G_0$ are certain
+members of the link, and every member is a common neighbour in $G_1$. If edges of
+$G_0$ connect all possible members to one certain member through certain ones,
+the link is connected. That takes a few operations on rows of $n / 32$ words.
+A second pass repeats the test for the edges left over with exact rows, which it
+derives from a matrix of edge ranks. Only the rest is searched.
 
-**Why Triton, not just PyTorch?** The merge-intersection has data-dependent control flow (pointer advances depend on comparison results). PyTorch has no efficient primitive for this. The Triton kernel expresses it naturally with `tl.where` and masked loads.
+For 2,500 points on a torus in $\mathbb{R}^4$ without a cutoff, there are 3.1
+million edges and 2.6 billion triangles. The first pass leaves 0.2% of the edges
+it tests, and 1,356 triangles are critical.
 
-### Stage 3b: GPU Apparent Pair Pre-Detection
+**The small matrix.** Rule 2 is applied to the boundaries of the critical triangles
+until only births and forest edges are left. Each round takes three steps for all
+entries at once, then equal entries cancel. Forest edges are paired in H0 and drop
+out. This is the gradient flow of a discrete Morse function, as in the distilled
+filtration of Koyama, Robins and Turner
+([arXiv:2412.07805](https://arxiv.org/abs/2412.07805)). The result has a row per
+critical triangle and a column per birth.
 
-The CPU reducer builds a list of incident triangle ranks for each edge,
-sorted in ascending order. For each edge outside the forest, it takes the
-first incident triangle and compares the triangle's maximum edge rank with
-the edge's own rank. Every match is an apparent pair. CUDA diagrams need no
-such list: an edge is apparent exactly if it closes a triangle when it
-enters, and its pivot is the first of these triangles.
+One CPU thread reduces it by cohomology, latest birth first. The working column is
+a bit set. Two coarser levels mark words that may be nonzero and are only cleaned
+while looking for the next pivot, so adding an entry needs no branch. Reduced
+columns with more than one row per four words are stored as words and added word by
+word, which matters most for points on high-dimensional spheres. For 29,339
+conformations of a ring of 11 atoms with 2.5 million edges, the matrix has 48,641
+columns, 102,332 rows and 468,589 entries.
+
+**Stopping early.** Edges with a nonempty link start nothing. Let $L$ be the last
+edge with an empty link. After $L$, H1 classes can only die. If none is left at
+the end of a longer prefix, later edges cannot change the diagram. For more than
+2 million edges, the first $2(L+1)$ are searched before the others, then longer
+prefixes. Links and boundaries are kept, so an unsuccessful prefix costs little.
+
+If an edge has more than 16,384 earlier neighbours at both ends and no bit row
+settles its link, H1 falls back to Stage 4.
+
+### Stage 3b: H1 Simplex Pairs on the CPU
+
+CPU pair queries list all triangles by intersecting the sorted neighbour lists of
+each edge's ends, and sort them by their last edge and third vertex. For each edge
+outside the forest, the first incident triangle is compared with the edge. If the
+edge is its last one, the two are an apparent pair. The other columns are reduced
+by cohomology in reverse filtration order, with sorted supports that are combined
+by symmetric difference. There is no triangle limit, but stored columns beyond
+100 million entries raise `MemoryError`.
 
 The standalone H1 apparent query can skip triangle enumeration. For a
 fixed edge uv, find the first common neighbour w for which both uw and vw
@@ -172,98 +215,7 @@ The scan needs no spanning forest, since an edge with this witness cannot
 be a forest edge. The CUDA simplex query runs the intersection to its
 first match or exhaustion, with no fixed degree cap.
 
-### Stage 3c: Residual Column Reduction on the CPU
-
-`rips_h1_gpu_native` reduces the edges that are not apparent pairs. Automatic
-H1 diagrams use it on the graph left by the collapse in Stage 4, or on the
-original graph when more than 3,810,779 vertices have an edge, because
-giotto-ph's int64 triangle indices overflow there. In the second case the
-explicit GPU reducer replaces giotto-ph as the fallback.
-
-```
-For each edge e outside the forest that is not apparent (in reverse filtration order):
-    column = coboundary of e
-    While column has a pivot that collides with an existing column:
-        XOR with the existing column (Z/2Z coefficients)
-    If column is non-zero:
-        Record pivot as a persistence pair
-    Else:
-        e is an essential feature (never killed)
-```
-
-**Rows that cannot hold a pivot.** Let ij be the last edge of triangle ijx, and
-let y < x be another common neighbour of i and j by earlier edges. If edge xy
-also comes before ij, tetrahedron ijxy gives
-
-$$\partial(ijx) = \partial(ijy) + \partial(ixy) + \partial(jxy),$$
-
-and the three triangles on the right all come before ijx. A working column is
-the coboundary of a set of edges, so its entry at ijx is the sum of its entries
-at those three. If ijx is in the column, so is an earlier triangle. The pivot is
-the earliest one and therefore never ijx. Leaving out this row changes no step
-of the reduction.
-
-Applied along a path, the argument shows that one triangle per connected
-component of the link is enough. This is Theorem 4.1 of Koyama, Mémoli, Robins
-and Turner ([arXiv:2307.16333](https://arxiv.org/abs/2307.16333)). The CPU
-programs PCPH and ASAph use the components as well. CUDA diagrams here only test
-single neighbours. That keeps some more rows, but the test is one scan that
-stops at the first such y, the same that finds apparent H2 births in explicit
-queries.
-
-Triangles are enumerated in tiles of about 16.8 million, and only the remaining
-rows are kept. For 29,339 conformations of a ring of 11 atoms with 2.2 million
-edges, 3.2 of 46.8 million triangles remain. The reduction takes 0.36 s instead
-of 4.2 s, and the peak GPU memory of the H1 request falls from 11.1 to 0.7 GB.
-
-For diagrams, the working column is a bit set over the rows under a
-64-ary tree of occupancy words (Bauer, Kerber, Reininghaus and Wagner, PHAT).
-An XOR flips one bit per entry of the added column, and finding the pivot reads
-one word per tree level. The working column is never merged or copied during
-the reduction. Apparent columns are read directly from the cofacet table, so
-only the other columns are stored.
-
-Apparent columns never change. The reduction therefore has two steps:
-
-1. Each remaining column adds apparent columns until its pivot belongs to none. Columns are independent here and run on up to 16 threads.
-2. One thread goes through the results in reverse filtration order and resolves pivots that two columns share, again with apparent columns where needed.
-
-Step 2 dominates. On seven inputs with 2,000 to 50,000 points, step 1 took 3 to
-21% of the reduction time on 16 threads. The threads shortened the whole
-reduction by at most 20%.
-
-An apparent edge is the latest face of its triangle, so it enters after the
-edges of any working column that holds the triangle. Step 1 therefore only adds
-columns of later edges, which a reduction may do in any order, and the pairs are
-the same for any number of threads.
-
-The cost depends on the topology and no static metric predicts it. `auto`
-therefore stops once it has added more than 200 entries per edge of the graph,
-checked after each added column, and reduces the collapsed graph with giotto-ph.
-The limit counts work, not time, so this choice is reproducible. `auto` does the
-same if the remaining rows do not fit in free GPU memory, at 200 bytes per row.
-
-CPU simplex-pair queries keep the merge-based Numba reducer, which combines
-sorted supports by symmetric difference. It has no work limit, but raises
-`MemoryError` if stored columns exceed 100 million entries.
-
-### Stage 3d: Stopping H1 Early (Automatic Diagrams)
-
-An edge that closes a triangle when it enters starts no H1 interval. Let $L$ be
-the last edge that closes none. After $L$, H1 classes can only die. If a prefix
-of the filtration contains $L$, includes every edge tied with its last one and
-has no essential H1 class, its H1 diagram is therefore the full one.
-
-`auto` finds $L$ by scanning witnesses from the longest edge back, which ends
-within 1,024 edges on most sparse graphs. It then tries prefixes of $2(L+1)$,
-$4(L+1)$ and 60% of the edges, and falls back to all edges. The later sizes are
-used only if the previous one is at most 30%. Nothing is tried if $2(L+1)$ exceeds 60%.
-
-A complete graph on 1,000 random points on the sphere needs about 3% of its
-edges. If a loop survives to the cutoff, every attempt is wasted work. The rule
-holds for H1 only, so H1 + H2 requests always use all edges.
-
-### Stage 4: Edge Collapse and giotto-ph Reduction (Automatic Diagrams)
+### Stage 4: Edge Collapse and giotto-ph Reduction (Automatic H1 + H2)
 
 At time $t$, edge $uv$ is dominated if one common neighbour is adjacent to
 every other common neighbour. While the edge stays dominated its insertion
@@ -282,14 +234,12 @@ graph, of at least 1,024 edges except for the last:
 
 The diagrams are exact, but the collapsed graph can keep more edges than
 the serial result. Graphs with at most 512 edges form a single block and
-are not collapsed. Graphs with a vertex degree above 2,048 skip the kernel.
-H1 requests then use Stage 3c on the original graph, and H1 + H2 requests use
-giotto-ph's own collapse.
+are not collapsed. Graphs with a vertex degree above 2,048 skip the kernel
+and use giotto-ph's own collapse.
 
-For H1, `auto` sorts the surviving edges by their new values and uses Stage 3c.
-For H1 + H2, and if Stage 3c exceeds a limit, the surviving edges form a COO
-matrix for `gph.ripser_parallel`, without isolated vertices. It runs on one thread. With giotto-ph 0.2.4 we saw runs on 8 or more threads
-occasionally lose intervals on a sparse 50,000-point input.
+The surviving edges form a COO matrix for `gph.ripser_parallel`, without isolated
+vertices. It runs on one thread. With giotto-ph 0.2.4 we saw runs on 8 or more
+threads occasionally lose intervals on a sparse 50,000-point input.
 
 ## 3b. Čech H0 and H1
 
@@ -318,9 +268,9 @@ change the diagram. On 1,000 points near the 19-sphere, 21.1 million empty acute
 triangles shrink to about 393,000 for 324,650 classes.
 
 The boundary matrix of the remaining triangles is reduced as in Rips H1: forest
-edges are dropped, apparent pairs are found on CUDA, and the bit-tree reducer
-handles the other edges. Rips edge collapse and the early stop for H1 do not
-apply, since they need the value of a triangle to be its longest edge.
+edges are dropped, and one CPU thread pairs the other edges with triangles. The
+link rules and the early stop of Rips H1 do not apply, since they need the value
+of a triangle to be its longest edge.
 
 The pair scan is $O(n^3)$ in the worst case but usually ends early for data of
 low intrinsic dimension. The matrices take $O(n^2)$ memory. Triangles can take more,
@@ -371,14 +321,12 @@ tied, also at the cutoff.
 |-------|-------------|----------|-------------|
 | Edge enumeration | $O(n^2 d)$ | $O(n^2 d)$ total work | $B \times B$ tiles with bounded workspace |
 | H0 forest | $O(E \log E)$ serial | $O(\log n)$ edge-selection rounds plus contraction passes | Parallel component minima |
-| Triangle enumeration | implicit | $O(E \cdot \bar{d})$ parallel | GPU parallel |
-| Apparent pairs | $O(E)$ serial | $O(E)$ GPU scatter/search | GPU-parallel |
-| Edge collapse | — | one Triton program per edge, about 64 blocks | GPU parallel |
-| Reduction | $O(E_{res} \cdot \bar{c})$ | native on the collapsed graph (H1), giotto-ph (H1 + H2) | Fewer and shorter columns |
+| Links (H1) | implicit | one Triton program per edge, $O(\bar{d} \log \bar{d})$ or $O(n / 32)$ per step | No list of triangles |
+| Edge collapse (H1 + H2) | — | one Triton program per edge, about 64 blocks | GPU parallel |
+| Reduction | $O(E_{res} \cdot \bar{c})$ | births and critical triangles only (H1), giotto-ph on the collapsed graph (H1 + H2) | Fewer and shorter columns |
 
 Where:
 - $B$ = block size for edge enumeration (32)
-- $B_E$ = edges per Triton program for apparent pairs (128)
 - $\bar{d}$ = average vertex degree
 - $\bar{c}$ = average column density in reduction
 - $E_{res} \approx 0.02 E$ = residual (non-apparent) edges
@@ -387,9 +335,9 @@ Where:
 
 **Wins** (sparse regime, density < 30%):
 - The GPU evaluates many distance tiles concurrently and emits only qualifying edges.
-- Apparent pair detection is embarrassingly parallel
+- The link of every edge is searched independently, and few triangles are critical
 - Boruvka MST has $O(E)$ parallelism per round
-- Parallel edge collapse leaves the reduction a much smaller graph when many edges are dominated
+- Parallel edge collapse leaves giotto-ph a much smaller graph when many edges are dominated
 
 **Loses** (H1 + H2 in the dense regime, density > 40%, or on high-dimensional random data where few edges collapse):
 - Column reduction becomes the bottleneck: $O(E_{res} \cdot \bar{c})$
@@ -397,7 +345,7 @@ Where:
 - giotto-ph reduces these columns on one CPU thread
 - GPU preprocessing overhead (kernel launches, data transfers) adds latency with little benefit
 
-H1 requests leave out most rows (Stage 3c). On dense graphs, edge collapse and triangle enumeration then take most of the time.
+H1 requests never list the triangles (Stage 3), so density matters much less. Enumerating and sorting the edges is then often the largest part.
 
 **Crossover** for H1 + H2: at ~30% edge density, the GPU preprocessing advantage is fully consumed by the column reduction cost. Above this, CPU methods with optimized BLAS win.
 
@@ -439,25 +387,24 @@ int32 entries, including the carry between slabs. Together these buffers
 use at most **8 MiB plus 8 bytes**. This bound excludes framework scratch
 space, inputs, outputs and downstream allocations.
 
-The edge list and CSR adjacency require $O(n+E)$ storage. Native H1
-diagrams on CUDA hold one tile of triangles at a time, at 12 bytes each,
-and then a table with three entries per remaining row (Stage 3c). The CPU
-reducer stores four int32 arrays of length $T$ and a cofacet table with
-$3T$ entries. Explicit CUDA reduction has additional costs for sparse
-supports, simplex keys and requested outputs.
+The edge list and CSR adjacency require $O(n+E)$ storage. Automatic H1
+diagrams add neighbour lists of the same size. On dense graphs of up to
+32,768 points they also hold a matrix of $n^2$ int32 edge ranks and up to
+1 GiB of adjacency bits. CPU simplex pairs store four int32 arrays of
+length $T$ and a cofacet table with $3T$ entries. Explicit CUDA reduction
+has additional costs for sparse supports, simplex keys and requested outputs.
 
 ### CPU Memory
 
 The giotto-ph handoff stores $O(n+E)$ COO entries, including the diagonal.
-The accumulated output of native H1 reduction scales with the number of
-residual columns. The diagram reducer also needs about one bit per row
-for its working column, plus a pool for reduced columns that grows on demand.
-If the pool exceeds its capacity, `auto` falls back to giotto-ph and the other
-modes raise `MemoryError`.
+Automatic H1 diagrams only hold the matrix of births and critical triangles
+and its reduced columns. CPU simplex pairs store their residual columns in a
+pool and raise `MemoryError` if it exceeds its capacity.
 
 ### CUDA reduction tradeoffs
 
-Automatic diagrams collapse edges on CUDA and reduce on the CPU.
+Automatic H1 + H2 diagrams collapse edges on CUDA and reduce on the CPU.
+Automatic H1 diagrams reduce a much smaller matrix there (Stage 3).
 Explicit GPU diagrams and simplex queries use parallel sparse column
 operations. Their cost depends on the number of unresolved pivots, the
 length of dependent chains, and the size of intermediate supports.
@@ -520,7 +467,7 @@ For large-scale manifold data where global topology matters, use the **Flood com
 #### Hard Constraints
 
 1. **H2 vertex limit**: $n < 65{,}536$ (16-bit packing in int64 keys). Does not apply to H0/H1.
-2. Native H1 diagrams on CUDA have no triangle limit. The rows that remain after Stage 3c need about 170 bytes each at the peak, and `auto` falls back to giotto-ph if 200 bytes per row exceed the free memory. The `auto` mode of the CPU reducer checks a limit of 10,000,000 triangles before it allocates its table. The explicit CPU reducer, including simplex-pair queries, has no triangle limit, but raises `MemoryError` if stored columns exceed 100 million entries. The CUDA link scanner and giotto-ph follow separate paths.
+2. Automatic H1 diagrams on CUDA have no triangle limit. Each edge needs an end with at most 16,384 earlier neighbours, unless bit rows settle its link (Stage 3). Otherwise H1 falls back to giotto-ph. CPU simplex-pair queries have no triangle limit either, but raise `MemoryError` if stored columns exceed 100 million entries. The CUDA link scanner and giotto-ph follow separate paths.
 3. CSR adjacency uses signed int32 offsets and requires $2E \leq 2^{31}-1$. Available memory can impose a tighter limit.
 
 ## 7. Historical roofline analysis (A100-80GB, automatic backend)
@@ -757,7 +704,7 @@ flash-ph runs its own exact parallel version on CUDA (Stage 4). CPU diagrams use
 
 For each edge, takes the common neighbours joined to both ends by earlier edges (the lune) and keeps one triangle per connected component. Theorem 4.1 shows that degree-1 persistence stays the same, and an appendix treats higher degrees. The authors' CPU implementation is EuclideanPH1.
 
-flash-ph uses this rule in two places. Automatic CUDA H1 diagrams leave out coboundary rows after a test of single neighbours (Stage 3c), and explicit H2 queries use the components.
+flash-ph uses this rule in two places. Automatic CUDA H1 diagrams search the components of every link (Stage 3), and explicit H2 queries prune tetrahedra by components. Stage 3 also follows the second paper below in replacing edges along a discrete gradient.
 
 - Koyama, M. A., Mémoli, F., Robins, V., and Turner, K. "Computation of degree-1 persistent homology on larger point-clouds using the Reduced Vietoris-Rips filtration." [arXiv:2307.16333](https://arxiv.org/abs/2307.16333), 2023, revised 2026.
 - Koyama, M. A., Robins, V., and Turner, K. "The distilled Vietoris Rips filtration for persistent homology and a new memory efficient algorithm." [arXiv:2412.07805](https://arxiv.org/abs/2412.07805), 2024.

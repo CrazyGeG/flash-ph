@@ -46,9 +46,9 @@ class RipsComplex:
             Must be 2 (Z/2Z). Kept for GUDHI API compatibility.
         backend : str
             CUDA diagram backend for H1 or H1 + H2. Use ``'gpu'`` for
-            sparse GPU reduction, ``'giotto'`` for C++, or ``'auto'``
-            for edge collapse followed by giotto-ph or, for H1, the
-            native reducer (default).
+            sparse GPU reduction, ``'giotto'`` for edge collapse and
+            giotto-ph, or ``'auto'`` (default) for critical triangles
+            with H1 alone and giotto-ph with H1 + H2.
 
         Returns None (GUDHI convention).
         """

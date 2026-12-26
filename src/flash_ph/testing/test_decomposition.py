@@ -181,21 +181,17 @@ def test_cpu_filtration_translation_and_strict_boundary():
     assert graph.edge_j.tolist() == list(range(1, 1100))
 
 
-def test_native_diagram_fails_on_capacity_loss(monkeypatch):
-    from flash_ph.boruvka import gpu_boruvka_mst
-    from flash_ph.reduce_h1_gpu import rips_h1_gpu_native
-
+def test_cpu_h1_pairs_fail_on_capacity_loss(monkeypatch):
     pts = torch.tensor([[2., 6.], [8., 5.], [7., 8.], [7., 3.], [2., 4.], [7., 8.]])
-    filt = rips_filtration(pts, 15.)
-    ranks = torch.arange(filt.edge_i.numel(), dtype=torch.int32)
-    mst, _ = gpu_boruvka_mst(filt.edge_i, filt.edge_j, ranks, len(pts))
-    args = (filt, len(pts), mst, 15., pts.device)
+    birth, death = rips_persistence_pairs(pts, 15.)[1]
+    length = torch.cdist(pts, pts)
+    start = length[birth[:, 0], birth[:, 1]]
+    end = torch.stack([length[t][:, t].max() for t in death])
     torch.testing.assert_close(
-        rips_h1_gpu_native(*args, backend="gpu"), torch.tensor([[sqrt(29), sqrt(34)]]),
-    )
+        torch.stack((start, end), 1)[end > start], torch.tensor([[sqrt(29), sqrt(34)]]))
     monkeypatch.setattr("flash_ph._numba_utils.MAX_POOL_ENTRIES", 0)
-    with pytest.raises(MemoryError, match="pivot pool"):
-        rips_h1_gpu_native(*args, backend="gpu")
+    with pytest.raises(MemoryError):
+        rips_persistence_pairs(pts, 15.)
 
 
 def test_h2_prunes_dependent_columns_only_for_pair_queries():

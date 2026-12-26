@@ -1,21 +1,11 @@
-"""GPU-native H1 persistence reduction for Rips complexes.
-
-Pipeline (cohomology approach — columns = edges, cofacets = triangles):
-1. Triton triangle enumeration → all triangles with max_edge_rank
-2. GPU face rank lookup → triangle face edge ranks
-3. GPU cofacet CSR construction → edge-to-triangle adjacency
-4. GPU apparent pair pre-detection (scatter-max + vectorized comparison)
-5. Cohomology reduction of the residual columns on the CPU
-6. Assembly → H1 persistence diagram
+"""H1 simplex pairs of a Rips filtration on the CPU.
 
 Uses cohomology (Ripser convention): process edges in reverse filtration
 order, pivot = SMALLEST cofacet. This processes E edge columns instead of T
-triangle columns, and most of them are apparent pairs.
+triangle columns, and most of them are apparent pairs. The others are reduced
+with the merge-based Numba reducer.
 
-Diagrams reduce the residual columns with a bit-tree working column. The cost
-depends on the topology and no static metric predicts it, so ``backend='auto'``
-stops after a fixed amount of work per edge and falls back to giotto-ph.
-Simplex pair queries use the merge-based Numba reducer without a limit.
+CUDA pair queries use ``gpu_pairs``, and CUDA diagrams ``rips_h1``.
 """
 from __future__ import annotations
 
@@ -23,94 +13,9 @@ import numpy as np
 import torch
 from torch import Tensor
 
-from flash_ph._limits import MAX_TRIANGLES, TriangleLimitExceeded
 from flash_ph.kernels.triangle_kernel import triangle_enumerate
-from flash_ph.persistence import SimplexPairs, _VALID_BACKENDS, _edge_vertices
+from flash_ph.persistence import SimplexPairs, _edge_vertices
 from flash_ph.rips import RipsFiltration
-
-
-# ---------------------------------------------------------------------------
-# Adaptive backend constants
-# ---------------------------------------------------------------------------
-
-# Entries added per edge before 'auto' switches to giotto-ph. Random clouds in
-# 5 to 50 dimensions needed fewer than 60 before rows were dropped.
-_MAX_WORK_PER_EDGE = 200
-# Triangles scanned at once on CUDA. Only possible pivots are kept.
-_TILE_ROWS = 1 << 24
-# Peak device memory of the coboundary table.
-_BYTES_PER_ROW = 200
-
-
-def _row_budget(device: torch.device) -> int:
-    """Rows of the coboundary table that fit in free device memory."""
-    cached = torch.cuda.memory_reserved(device) - torch.cuda.memory_allocated(device)
-    free = torch.cuda.mem_get_info(device)[0] + cached
-    return min(torch.iinfo(torch.int32).max, free // _BYTES_PER_ROW)
-
-
-def _possible_pivots(filt: RipsFiltration) -> Tensor:
-    """Triangles that may end an H1 class, as sorted (last edge, vertex) keys.
-
-    Let ij be the last edge of triangle ijx, and let y < x be another vertex of
-    its link. If edge xy comes before ij, tetrahedron ijxy writes the boundary
-    of ijx as the sum of those of ijy, ixy and jxy. All three come earlier, and
-    a coboundary that contains ijx contains one of them. Its first triangle, the
-    pivot, is therefore never ijx. The first triangle of each link remains.
-
-    Koyama et al. (arXiv:2307.16333, Theorem 4.1) keep one triangle for each
-    connected component of the link. This test keeps those and a few more.
-    """
-    from flash_ph.kernels.links import Links
-
-    links = Links(filt)
-    return torch.cat([links.empty] + [
-        tile.triangles[tile.first() < 0] for tile in links.tiles(_TILE_ROWS)
-    ])
-
-
-def _reduce_possible_pivots(filt: RipsFiltration, mst_idx: Tensor, max_work: int):
-    """H1 diagram on CUDA, or None if a limit is hit.
-
-    Rows that cannot hold a pivot are left out of the coboundary matrix. Each
-    working column keeps its first nonzero row, so all pairs stay the same.
-    """
-    from flash_ph import _numba_utils
-    from flash_ph._bit_tree import reduce_columns
-    from flash_ph.gpu_pairs import Boundaries
-
-    keys = _possible_pivots(filt)
-    E, R, device = filt.edge_i.numel(), keys.numel(), keys.device
-    if R > _row_budget(device):
-        return None
-    last = keys >> 32
-    row = torch.arange(R, device=device)
-    entries = (Boundaries(filt).triangles(keys) << 32 | row[:, None]).flatten()
-    entries = entries.sort().values
-    offsets = torch.searchsorted(entries, torch.arange(E + 1, device=device) << 32)
-
-    # An edge with a nonempty link is apparent. Its pivot is the first triangle.
-    first = torch.ones(R, dtype=torch.bool, device=device)
-    first[1:] = last[1:] != last[:-1]
-    owner = torch.where(first, last, -1).int()
-    births = torch.ones(E, dtype=torch.bool, device=device)
-    births[mst_idx] = False
-    births[last] = False
-    births = births.nonzero()[:, 0].flip(0)
-
-    pivots, status = reduce_columns(
-        births.cpu().numpy(), offsets.cpu().numpy(), entries.int().cpu().numpy(),
-        owner.cpu().numpy(), max_work, _numba_utils.MAX_POOL_ENTRIES,
-    )
-    if status:
-        return None
-    pivots = torch.from_numpy(pivots).to(device)
-    finite = pivots >= 0
-    birth = filt.edge_dist[births]
-    death = torch.full_like(birth, float('inf'))
-    death[finite] = filt.edge_dist[last[pivots[finite]]]
-    h1 = torch.stack([birth, death], dim=1)[birth < death]
-    return h1[h1[:, 0].argsort(stable=True)]
 
 
 def _ranked_triangles(filt: RipsFiltration, **limits):
@@ -315,18 +220,6 @@ def _gpu_apparent_pair_predetect(
     return cof_max_face, is_apparent, ap_births, ap_deaths, ap_pivots_all
 
 
-def _fallback_giotto_h1(filt, n, max_edge_length, device):
-    """Fall back to giotto-ph C++ reduction for H1.
-
-    Reuses the existing ``_rips_h1h2_giotto`` path which builds a COO
-    sparse distance matrix from GPU-enumerated edges and calls
-    ``gph.ripser_parallel`` with edge collapse.
-    """
-    from flash_ph.persistence import _rips_h1h2_giotto
-    diagrams = _rips_h1h2_giotto(filt, n, 1, max_edge_length, device)
-    return diagrams[0]
-
-
 # ---------------------------------------------------------------------------
 # CPU transfer + Numba pool setup (inlined from gpu_prepass steps 4-5)
 # ---------------------------------------------------------------------------
@@ -399,33 +292,6 @@ def _prepare_numba_state(
 # Residual column reduction
 # ---------------------------------------------------------------------------
 
-def _reduce_diagram(
-    cofacet_offsets, cofacet_ranks, skip_mask, is_apparent, ap_ranks, ap_pivots,
-    rank_to_filt, max_work,
-):
-    """Return (births, deaths, essential births), or None if a limit is hit."""
-    from flash_ph import _numba_utils
-    from flash_ph._bit_tree import reduce_columns
-
-    E = skip_mask.numel()
-    T = rank_to_filt.numel() - E
-    owner = torch.full((T,), -1, dtype=torch.int32, device=skip_mask.device)
-    owner[ap_pivots.long() - E] = ap_ranks
-    residual = (~(is_apparent | skip_mask)).nonzero().flatten().flip(0)
-    pivots, status = reduce_columns(
-        residual.cpu().numpy(), cofacet_offsets.cpu().numpy(),
-        (cofacet_ranks - E).cpu().numpy(), owner.cpu().numpy(),
-        max_work, _numba_utils.MAX_POOL_ENTRIES,
-    )
-    if status:
-        return None
-    pivots = torch.from_numpy(pivots).to(residual.device)
-    paired = pivots >= 0
-    births, deaths = residual[paired], pivots[paired] + E
-    positive = rank_to_filt[deaths] > rank_to_filt[births]
-    return births[positive], deaths[positive], residual[~paired]
-
-
 def _reduce_full(
     col_np, off_np, cof_np, skip_np, r2f_np, cmf_np,
     hm_keys, hm_vals, hm_cap,
@@ -450,190 +316,45 @@ def _reduce_full(
 # Orchestrator
 # ---------------------------------------------------------------------------
 
-def rips_h1_gpu_native(
-    filt, n, mst_idx, max_edge_length, device, backend='auto', *,
-    return_all_pairs=False, fallback=None,
-):
-    """GPU-native H1 persistence for Rips complexes (with adaptive fallback).
+def h1_simplex_pairs(filt: RipsFiltration, mst_idx: Tensor) -> SimplexPairs:
+    """All H1 pairs, including zero-length ones, in the order of their births.
 
-    Uses cohomology reduction: columns = edges, cofacets = triangles.
-    Pre-computes apparent pairs on GPU, then reduces the residual columns on
-    the CPU, within a work limit if ``backend`` is ``'auto'``. Diagrams on CUDA
-    leave out triangles that can never be pivots.
-
-    Parameters
-    ----------
-    filt : RipsFiltration
-    n : int — number of points
-    mst_idx : Tensor — MST edge indices (from gpu_boruvka_mst)
-    max_edge_length : float — threshold for giotto-ph fallback
-    device : torch.device
-    backend : str
-        ``'auto'`` (default) — limit the residual work, and the triangle count
-        on CPU.
-        ``'gpu'`` — always use the native reducer, without a work limit.
-        ``'giotto'`` — always use giotto-ph C++ reduction.
-    return_all_pairs : bool
-        Return SimplexPairs including zero-length pairs. Requires the
-        native backend (``'gpu'``), including when run on CPU.
-    fallback : callable, optional
-        Returns the diagram if ``'auto'`` exceeds a limit. The default runs
-        giotto-ph on ``filt``.
-
-    Returns
-    -------
-    H1 persistence diagram, or SimplexPairs in all-pairs mode.
+    ``mst_idx`` holds the ranks of the minimum spanning forest. There is no limit
+    on the triangle count, so host memory is the only bound.
     """
-    if backend not in _VALID_BACKENDS:
-        raise ValueError(
-            f"backend must be one of {_VALID_BACKENDS}, got {backend!r}"
-        )
-
-    if return_all_pairs and backend != 'gpu':
-        raise ValueError("Simplex pairs require the native backend ('gpu')")
-
-    if fallback is None:
-        def fallback():
-            return _fallback_giotto_h1(filt, n, max_edge_length, device)
-
-    # Early exit: always use giotto-ph if requested
-    if backend == 'giotto':
-        return fallback()
-
-    E = filt.edge_i.shape[0]
-    edge_i = filt.edge_i
-    edge_j = filt.edge_j
-    max_work = (_MAX_WORK_PER_EDGE * E if backend == 'auto'
-                else torch.iinfo(torch.int64).max)
-
-    if edge_i.is_cuda and not return_all_pairs:
-        h1 = _reduce_possible_pivots(filt, mst_idx, max_work)
-        if h1 is None:
-            if backend == 'gpu':
-                raise MemoryError("Native reduction exceeds the available memory")
-            return fallback()
-        return h1
-
-    # Reuse the count pass on CUDA and in the high-degree Numba path.
-    # A collapsed graph cannot supply identities on the original complex.
-    # The explicit CPU reducer has no fallback, so host memory is its only bound.
-    unlimited = backend == 'gpu' and edge_i.device.type == 'cpu'
-    budget = torch.iinfo(torch.int64).max if unlimited else MAX_TRIANGLES
-    try:
-        triangles, tri_max_rank, tri_sort_perm = _ranked_triangles(
-            filt, max_triangles=budget)
-    except TriangleLimitExceeded:
-        if backend != 'auto':
-            raise
-        return fallback()
+    E, device = filt.edge_i.numel(), filt.edge_i.device
+    triangles, tri_max_rank, tri_sort_perm = _ranked_triangles(
+        filt, max_triangles=torch.iinfo(torch.int64).max)
     T = tri_max_rank.numel()
-
-    # Edge filtration values
-    edge_filt = filt.edge_dist
-
-    # MST mask (skip these edges — they're paired in H0)
-    mst_mask = torch.zeros(E, dtype=torch.bool, device=device)
-    if mst_idx.numel() > 0:
-        mst_mask[mst_idx] = True
-
+    forest = torch.zeros(E, dtype=torch.bool, device=device)
+    forest[mst_idx] = True
     if T == 0:
-        # No triangles → all non-MST edges are essential H1
-        nonmst_ranks = (~mst_mask).nonzero(as_tuple=True)[0].to(torch.int32)
-        if return_all_pairs:
-            return _h1_simplex_pairs(
-                filt, triangles, nonmst_ranks[:0], tri_sort_perm, nonmst_ranks,
-            )
-        if nonmst_ranks.numel() == 0:
-            return torch.empty(0, 2, dtype=torch.float32, device=device)
-        births = edge_filt[nonmst_ranks.long()]
-        deaths = torch.full_like(births, float('inf'))
-        h1 = torch.stack([births, deaths], dim=1)
-        return h1[births.argsort(stable=True)]
+        # Without triangles, every other edge starts an essential class.
+        births = (~forest).nonzero()[:, 0].int()
+        return _h1_simplex_pairs(filt, triangles, births[:0], tri_sort_perm, births)
 
     if max(E + T, 3 * T) > torch.iinfo(torch.int32).max:
         raise OverflowError("Native H1 triangle ranks or cofacet offsets exceed int32")
-    face_ranks = _lookup_face_ranks_gpu(
-        *triangles, edge_i, edge_j, n,
-    )
-
+    face_ranks = _lookup_face_ranks_gpu(*triangles, filt.edge_i, filt.edge_j, filt.n)
     tri_global_rank = torch.empty(T, dtype=torch.int32, device=device)
-    tri_global_rank[tri_sort_perm] = (
-        torch.arange(T, dtype=torch.int32, device=device) + E
-    )
-
-    # --- Step 4: Build cofacet CSR (edge → triangle global ranks) ---
+    tri_global_rank[tri_sort_perm] = torch.arange(T, dtype=torch.int32, device=device) + E
     cofacet_offsets, cofacet_ranks = _build_cofacet_csr_h1(
         face_ranks, tri_global_rank, E, T, device,
     )
-
-    # --- Step 5: Build rank_to_filt ---
-    tri_filt_sorted = edge_filt[tri_max_rank[tri_sort_perm].long()]
-    rank_to_filt = torch.cat([edge_filt, tri_filt_sorted])
-
-    # --- Step 6: Build column inputs ---
+    length = filt.edge_dist
+    rank_to_filt = torch.cat([length, length[tri_max_rank[tri_sort_perm].long()]])
     col_ranks = torch.arange(E, dtype=torch.int32, device=device)
-    skip_mask = mst_mask
-
-    # --- Step 7: GPU apparent pair pre-detection ---
-    total = E + T
-    cof_max_face, is_apparent, ap_births, ap_deaths, ap_pivots = (
-        _gpu_apparent_pair_predetect(
-            col_ranks, cofacet_offsets, cofacet_ranks,
-            skip_mask, rank_to_filt, total,
-        )
+    cof_max_face, is_apparent, _, _, ap_deaths = _gpu_apparent_pair_predetect(
+        col_ranks, cofacet_offsets, cofacet_ranks, forest, rank_to_filt, E + T,
     )
-    if return_all_pairs:
-        ap_births, ap_deaths = col_ranks[is_apparent], ap_pivots
-
-    # --- Step 8: Reduce the residual columns on the CPU ---
-    if return_all_pairs:
-        numba_state = _prepare_numba_state(
+    births, deaths, essential = (
+        torch.from_numpy(a).to(device) for a in _reduce_full(*_prepare_numba_state(
             col_ranks, cofacet_offsets, cofacet_ranks,
-            skip_mask, rank_to_filt, cof_max_face, is_apparent,
-        )
-        births, deaths, ess_births = (
-            torch.from_numpy(a).to(device)
-            for a in _reduce_full(*numba_state, return_all_pairs=True)
-        )
-    else:
-        result = _reduce_diagram(
-            cofacet_offsets, cofacet_ranks, skip_mask, is_apparent,
-            col_ranks[is_apparent], ap_pivots, rank_to_filt,
-            max_work,
-        )
-        if result is None:
-            if backend == 'gpu':
-                raise MemoryError("Native reduction pivot pool exhausted")
-            return fallback()
-        births, deaths, ess_births = result
-
-    # --- Step 9: Merge apparent and residual pairs ---
-    pair_births = torch.cat((ap_births, births))
-    pair_deaths = torch.cat((ap_deaths, deaths))
-
-    if return_all_pairs:
-        triangle_rows = tri_sort_perm[pair_deaths.long() - E]
-        return _h1_simplex_pairs(
-            filt, triangles, pair_births, triangle_rows, ess_births,
-        )
-
-    # --- Step 10: Convert global ranks → filtration values → H1 diagram ---
-    parts = []
-
-    if pair_births.numel() > 0:
-        finite_births = rank_to_filt[pair_births.long()]
-        finite_deaths = rank_to_filt[pair_deaths.long()]
-        parts.append(torch.stack([finite_births, finite_deaths], dim=1))
-
-    if ess_births.numel() > 0:
-        ess_birth_filt = rank_to_filt[ess_births.long()]
-        ess_death_filt = torch.full_like(ess_birth_filt, float('inf'))
-        parts.append(torch.stack([ess_birth_filt, ess_death_filt], dim=1))
-
-    if parts:
-        h1 = torch.cat(parts, dim=0)
-        h1 = h1[h1[:, 0].argsort(stable=True)]
-    else:
-        h1 = torch.empty(0, 2, dtype=torch.float32, device=device)
-
-    return h1
+            forest, rank_to_filt, cof_max_face, is_apparent,
+        ), return_all_pairs=True)
+    )
+    births = torch.cat((col_ranks[is_apparent], births))
+    deaths = torch.cat((ap_deaths, deaths))
+    return _h1_simplex_pairs(
+        filt, triangles, births, tri_sort_perm[deaths.long() - E], essential,
+    )

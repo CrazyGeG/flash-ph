@@ -12,9 +12,7 @@ import numpy as np
 import torch
 from torch import Tensor
 
-from flash_ph.rips import (
-    RipsFiltration, _as_points, _build_vertex_csr, _validate_cutoff, rips_filtration,
-)
+from flash_ph.rips import RipsFiltration, _as_points, _validate_cutoff, rips_filtration
 from flash_ph.boruvka import gpu_boruvka_mst, spanning_forest
 
 _VERTEX_PACK_BITS = 16
@@ -50,83 +48,7 @@ def _edge_vertices(filt: RipsFiltration, ranks: Tensor) -> Tensor:
 # giotto-ph C++ backend
 # ---------------------------------------------------------------------------
 
-# giotto-ph indexes triangles in int64, which allows 3,810,779 vertices for H1.
-_GIOTTO_MAX_H1_VERTICES = 3_810_779
-
-# Longest prefix, as a fraction of the edges, worth reducing before all of them.
-_MAX_PREFIX = 0.6
-
-
-def _last_edge_without_triangle(filt, begin, end=None):
-    """Last edge rank in the range that closes no triangle on insertion, or -1."""
-    from flash_ph.kernels.links import Links
-
-    links = Links(filt)
-    end, size = filt.edge_i.numel() if end is None else end, 1024
-    while end > begin:
-        # Sparse graphs usually have such an edge among the last few.
-        start = max(begin, end - size)
-        none = (links.first(start, end)[start:end] < 0).nonzero()
-        if none.numel():
-            return start + int(none[-1])
-        end, size = start, 8 * size
-    return -1
-
-
-def _filtration_prefix(filt, size):
-    """Keep the first ``size`` edges."""
-    keep = filt.vert_adj_rank < size
-    kept = torch.nn.functional.pad(keep.cumsum(0, dtype=torch.int32), (1, 0))
-    return filt._replace(
-        edge_i=filt.edge_i[:size], edge_j=filt.edge_j[:size],
-        edge_dist=filt.edge_dist[:size],
-        vert_adj_ptr=kept[filt.vert_adj_ptr.long()],
-        vert_adj_idx=filt.vert_adj_idx[keep], vert_adj_rank=filt.vert_adj_rank[keep],
-        vert_adj_dist=filt.vert_adj_dist[keep],
-    )
-
-
-def _sorted_filtration(edge_i, edge_j, dist, n):
-    """Filtration of an edge list whose values are not in order."""
-    order = dist.argsort(stable=True)
-    edge_i, edge_j, dist = edge_i[order], edge_j[order], dist[order]
-    rank = torch.arange(order.numel(), dtype=torch.int32, device=order.device)
-    csr = _build_vertex_csr(edge_i, edge_j, rank, dist, n)
-    return RipsFiltration(edge_i, edge_j, dist, *csr, n)
-
-
-def _rips_h1_auto(filt, n, mst_idx, max_edge_length, device):
-    """Automatic H1 on CUDA, on a prefix of the filtration if that is enough.
-
-    An edge that closes a triangle on insertion starts no H1 interval. Once
-    all later edges are of that kind and no class is alive, H1 is complete.
-    """
-    E = filt.edge_i.numel()
-    limit = int(_MAX_PREFIX * E)
-    sizes = []
-    if _last_edge_without_triangle(filt, limit // 2) < 0:
-        sizes = [2 * (_last_edge_without_triangle(filt, 0, limit // 2) + 1)]
-        # Large loops can outlive the first guess by far.
-        if sizes[0] <= limit // 2:
-            sizes.append(2 * sizes[0])
-        if 2 * sizes[0] <= limit // 2:
-            sizes.append(limit)
-    for size in sizes:
-        if not size:
-            break
-        # Include every edge tied with the last one.
-        size = int(torch.searchsorted(
-            filt.edge_dist, filt.edge_dist[size - 1], right=True))
-        if size == E:
-            break
-        h1, = _rips_h1h2_giotto(
-            _filtration_prefix(filt, size), n, 1, max_edge_length, device, mst_idx)
-        if h1[:, 1].isfinite().all():
-            return h1
-    return _rips_h1h2_giotto(filt, n, 1, max_edge_length, device, mst_idx)[0]
-
-
-def _rips_h1h2_giotto(filt, n, max_dim, max_edge_length, device, mst_idx=None):
+def _rips_h1h2_giotto(filt, n, max_dim, max_edge_length, device):
     """H1 (+H2) via giotto-ph C++ lockfree reduction engine.
 
     Edges are collapsed on CUDA if possible, then passed to
@@ -134,47 +56,17 @@ def _rips_h1h2_giotto(filt, n, max_dim, max_edge_length, device, mst_idx=None):
 
     The C++ reduction runs on one thread. With giotto-ph 0.2.4, 8 or more
     threads occasionally lose intervals on large sparse inputs.
-
-    With ``mst_idx`` given and ``max_dim=1``, CUDA graphs go to the native H1
-    reducer first. Graphs that giotto-ph cannot index stay on CUDA.
     """
-    if mst_idx is not None and max_dim == 1 and n > _GIOTTO_MAX_H1_VERTICES:
-        touched = int((filt.vert_adj_ptr.diff() > 0).sum())
-        if touched > _GIOTTO_MAX_H1_VERTICES:
-            from flash_ph.gpu_pairs import higher
-            from flash_ph.reduce_h1_gpu import rips_h1_gpu_native
-
-            return [rips_h1_gpu_native(
-                filt, n, mst_idx, max_edge_length, device,
-                fallback=lambda: higher(filt, 1, mst_idx, intervals=True)[0],
-            )]
-    edge_i, edge_j, dist = filt.edge_i, filt.edge_j, filt.edge_dist
-    collapsed = False
-    if edge_i.is_cuda:
+    graph = None
+    if filt.edge_i.is_cuda:
         from flash_ph.kernels.collapse import collapse_edges
 
-        with torch.cuda.device(edge_i.device):
-            result = collapse_edges(filt)
-        if result is not None:
-            edge_i, edge_j, dist = result
-            collapsed = True
-        if mst_idx is not None and max_dim == 1:
-            from flash_ph.reduce_h1_gpu import rips_h1_gpu_native
-
-            with torch.cuda.device(edge_i.device):
-                if collapsed:
-                    filt = _sorted_filtration(edge_i, edge_j, dist, n)
-                    mst_idx = spanning_forest(filt.edge_i, filt.edge_j, n)
-                return [rips_h1_gpu_native(
-                    filt, n, mst_idx, max_edge_length, device,
-                    fallback=lambda: _giotto_diagrams(
-                        edge_i, edge_j, dist, n, 1, max_edge_length, device,
-                        collapse=not collapsed,
-                    )[0],
-                )]
+        with torch.cuda.device(filt.edge_i.device):
+            graph = collapse_edges(filt)
+    collapsed = graph is not None
     return _giotto_diagrams(
-        edge_i, edge_j, dist, n, max_dim, max_edge_length, device,
-        collapse=not collapsed,
+        *(graph if collapsed else (filt.edge_i, filt.edge_j, filt.edge_dist)),
+        n, max_dim, max_edge_length, device, collapse=not collapsed,
     )
 
 
@@ -267,10 +159,10 @@ def rips_persistence(
         0 (H0 only), 1 (H0 + H1), or 2 (H0 + H1 + H2). Default 1.
         H2 uses 16-bit vertex packing internally, requiring n < 65536.
     backend : str
-        Higher-dimensional reduction on CUDA. ``'auto'`` (default) and
-        ``'giotto'`` collapse edges on the GPU, then reduce with giotto-ph.
-        For H1 alone, ``'auto'`` uses the native reducer instead and skips
-        long edges once they cannot change the diagram.
+        Higher-dimensional reduction on CUDA. For H1 alone, ``'auto'``
+        (default) finds critical triangles on the GPU and pairs them on the
+        CPU. ``'giotto'``, and ``'auto'`` for H1 + H2, collapse edges on the
+        GPU, then reduce with giotto-ph.
         Use ``'gpu'`` for Triton link scans and sparse GPU reduction
         through H2. CPU diagrams use giotto-ph throughout.
 
@@ -317,8 +209,15 @@ def rips_persistence(
     # Step 1: Build Rips filtration
     filt = rips_filtration(points, max_edge_length)
 
-    # Step 2: minimum spanning forest for H0
-    mst_idx = spanning_forest(filt.edge_i, filt.edge_j, n)
+    # Step 2: minimum spanning forest for H0. The automatic CUDA path finds it
+    # together with H1.
+    found = None
+    if device.type == "cuda" and max_dim == 1 and backend == "auto":
+        from flash_ph.rips_h1 import rips_h0_h1
+
+        with torch.cuda.device(device):
+            found = rips_h0_h1(filt)
+    mst_idx = found[0] if found else spanning_forest(filt.edge_i, filt.edge_j, n)
 
     # Build H0 diagram
     h0_parts = []
@@ -349,14 +248,13 @@ def rips_persistence(
         return [h0]
 
     # Apply the same public ordering to all higher-dimensional backends.
-    if device.type == "cuda" and backend == "gpu":
+    if found:
+        diagrams = [found[1]]
+    elif device.type == "cuda" and backend == "gpu":
         from flash_ph.gpu_pairs import higher
 
         with torch.cuda.device(device):
             diagrams = higher(filt, max_dim, mst_idx, intervals=True)
-    elif device.type == "cuda" and max_dim == 1 and backend == "auto":
-        with torch.cuda.device(device):
-            diagrams = [_rips_h1_auto(filt, n, mst_idx, max_edge_length, device)]
     else:
         diagrams = _rips_h1h2_giotto(filt, n, max_dim, max_edge_length, device)
     return [h0] + [_sort_diagram(diag) for diag in diagrams]
@@ -400,12 +298,9 @@ def rips_persistence_pairs(
     births = torch.arange(filt.n, dtype=torch.int32, device=device)
     result = [SimplexPairs(births[:, None], torch.from_numpy(deaths).to(device))]
     if max_dim >= 1:
-        from flash_ph.reduce_h1_gpu import rips_h1_gpu_native
+        from flash_ph.reduce_h1_gpu import h1_simplex_pairs
 
-        result.append(rips_h1_gpu_native(
-            filt, filt.n, mst_idx, max_edge_length, device,
-            backend="gpu", return_all_pairs=True,
-        ))
+        result.append(h1_simplex_pairs(filt, mst_idx))
     if max_dim == 2:
         from flash_ph.decomposition import _h2_pairs
 

@@ -59,54 +59,15 @@ def test_chunk_outputs_do_not_retain_full_column_buffers():
             assert result.base.size <= len(order)
 
 
-def test_triangle_limit_by_mode_and_device(complete_graph, monkeypatch):
-    from flash_ph import reduce_h1_gpu as native
-    from flash_ph._limits import TriangleLimitExceeded
-    from flash_ph.boruvka import gpu_boruvka_mst
+def test_cpu_simplex_pairs_have_no_triangle_limit(monkeypatch):
+    from flash_ph import reduce_h1_gpu, rips_persistence_pairs
 
-    device = complete_graph[0][0].device
-    # A 5-clique exceeds the test budget. A separate square has essential H1.
-    x = torch.tensor([[0., 0.]] * 5 + [[4., 0.], [5., 0.], [4., 1.], [5., 1.]],
-                     device=device)
-    f = rips_filtration(x, 1.2)
-    mst, _ = gpu_boruvka_mst(f.edge_i, f.edge_j,
-                             torch.arange(len(f.edge_i), device=device, dtype=torch.int32), f.n)
-    args = (f, f.n, mst, 1.2, device)
-    monkeypatch.setattr(native, "MAX_TRIANGLES", 9)
-
-    def unexpected(*args, **kwargs):
-        pytest.fail("over-budget input reached the triangle table")
-
-    # CUDA diagrams have no triangle table. CPU ones fall back to giotto-ph.
-    with monkeypatch.context() as patch:
-        patch.setattr(native, "_lookup_face_ranks_gpu", unexpected)
-        actual = native.rips_h1_gpu_native(*args, backend="auto")
-    assert actual.device == device
-    assert actual.tolist() == [[1., float("inf")]]
-    if device.type == "cuda":
-        with pytest.raises(TriangleLimitExceeded):
-            native.rips_h1_gpu_native(*args, backend="gpu", return_all_pairs=True)
-    else:
-        # Explicit CPU reduction is not subject to the budget.
-        pairs = native.rips_h1_gpu_native(*args, backend="gpu", return_all_pairs=True)
-        assert len(pairs.birth_vertices) == len(f.edge_i) - len(mst)
-        assert (pairs.death_vertices[:, 0] < 0).sum() == 1
-
-    def broken(*args, **kwargs):
-        raise ValueError("unrelated failure")
-
-    monkeypatch.setattr(native, "triangle_enumerate", broken)
-    mode = dict(backend="gpu", return_all_pairs=True) if device.type == "cuda" else {}
-    with pytest.raises(ValueError, match="unrelated failure"):
-        native.rips_h1_gpu_native(*args, **mode)
-
-
-def test_row_budget_follows_free_memory(monkeypatch):
-    from flash_ph import reduce_h1_gpu as native
-
-    monkeypatch.setattr(torch.cuda, "memory_reserved", lambda device: 3000)
-    monkeypatch.setattr(torch.cuda, "memory_allocated", lambda device: 1000)
-    monkeypatch.setattr(native, "_BYTES_PER_ROW", 100)
-    for free, rows in ((0, 20), (10**6, 10**4 + 20), (10**13, 2**31 - 1)):
-        monkeypatch.setattr(torch.cuda, "mem_get_info", lambda device: (free, 10**13))
-        assert native._row_budget(torch.device("cuda")) == rows
+    limits = []
+    enumerate_ = reduce_h1_gpu.triangle_enumerate
+    monkeypatch.setattr(reduce_h1_gpu, "triangle_enumerate",
+                        lambda *a, **k: limits.append(k["max_triangles"]) or enumerate_(*a, **k))
+    # A 5-clique and a separate square with essential H1.
+    x = torch.tensor([[0., 0.]] * 5 + [[4., 0.], [5., 0.], [4., 1.], [5., 1.]])
+    pairs = rips_persistence_pairs(x, 1.2)[1]
+    assert limits == [torch.iinfo(torch.int64).max]
+    assert (pairs.death_vertices[:, 0] < 0).sum() == 1

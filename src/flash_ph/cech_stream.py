@@ -19,7 +19,8 @@ import triton
 import triton.language as tl
 
 from flash_ph.boruvka import spanning_forest
-from flash_ph.cech import _MARGIN, _ball_values, _check_capacity, _h1_bars, _odd, _radii
+from flash_ph._h1_pairs import cancel_pairs
+from flash_ph.cech import _MARGIN, _ball_values, _check_capacity, _h1_bars, _radii
 from flash_ph.kernels import cech_stream as kernels
 from flash_ph.kernels.cech import FLOOR
 
@@ -292,7 +293,7 @@ def _boundary(c: _Cloud, sides: Tensor, critical: Tensor) -> Tensor:
             (_key(c, i, m)[back], _key(c, j, m)[back]))), 1)
         entry, count = entry.unique(dim=0, return_counts=True)
         triangle, key = entry[count % 2 == 1].T.contiguous()
-    return _odd(torch.cat(done))
+    return cancel_pairs(torch.cat(done))
 
 
 def _to_matrix(n: int, reason: str) -> None:

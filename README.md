@@ -227,7 +227,7 @@ For persistence diagrams, the execution path depends on the device and dimension
 
 - **Edge enumeration** processes the upper triangle of the distance grid in slabs. Two int32 buffers for tile counts and prefixes use at most 8 MiB plus 8 bytes together, excluding outputs and temporary storage used by PyTorch. Large grids recompute counts for each slab. Distance work remains quadratic in the number of points.
 - **H0** uses the Borůvka spanning forest with edge ranks as weights. Each round contracts all selected edges, including conflicting proposals for the same root. For diagrams, graphs of up to 524,288 edges use a union-find on the CPU instead, which avoids the device synchronizations and gives the same forest.
-- **Automatic CUDA diagrams** collapse edges with a Triton kernel. H1 requests then use a native reducer. The GPU finds apparent pairs and leaves out triangles that can never end a class, a rule due to [Koyama et al.](https://arxiv.org/abs/2307.16333) The other columns are reduced on the CPU, for the most part on one thread. H1 + H2 requests use giotto-ph. H1 requests also skip long edges that can no longer change the diagram. Graphs with a vertex degree above 2,048 skip the collapse for H1 and use the serial giotto-ph collapse for H1 + H2. CPU diagrams use giotto-ph for both steps.
+- **Automatic CUDA diagrams** for H1 never list the triangles. The GPU searches the common neighbours of each edge and keeps the few triangles that can end a class, by a theorem of [Koyama et al.](https://arxiv.org/abs/2307.16333) It then writes their boundaries as sums of H1 births, and one CPU thread reduces the small matrix that remains. H1 + H2 requests collapse edges with a Triton kernel, then use giotto-ph. Graphs with a vertex degree above 2,048 use the serial giotto-ph collapse there. CPU diagrams use giotto-ph for both steps.
 - **giotto-ph runs on one thread.** With version 0.2.4 we saw runs on 8 or more threads occasionally lose intervals on a sparse 50,000-point input.
 - **Explicit CUDA diagrams** with `backend="gpu"`, simplex queries and matrix export use the original graph without collapse. The timings below predate the sparse GPU reduction path.
 
@@ -325,7 +325,7 @@ On a 2D manifold, edge density is **fixed by the threshold** (not by n), so E gr
 | Constraint | Limit | Reason |
 |-----------|-------|--------|
 | n for H2 | < 65,536 | 16-bit vertex packing in int64 keys |
-| Native H1 reduction | About 200 bytes of free GPU memory per remaining row | Applies to automatic H1 diagrams on CUDA, which otherwise fall back to giotto-ph. Triangles are enumerated in tiles and have no limit of their own. `backend="auto"` of the reducer on CPU allows 10,000,000 triangles. CPU simplex-pair queries have no triangle limit, but raise `MemoryError` if stored columns exceed 100 million entries. The explicit GPU link scanner has separate limits. |
+| Neighbours for H1 | ≤ 16,384 earlier ones at one end of each edge | Applies to automatic H1 diagrams on CUDA, which otherwise fall back to giotto-ph. Bit rows settle most links of dense graphs with up to 32,768 points without this limit. There is no triangle limit. CPU simplex-pair queries raise `MemoryError` if stored columns exceed 100 million entries. The explicit GPU link scanner has separate limits. |
 | GPU memory | Device dependent | Account for the graph, requested outputs, support growth and temporary storage. |
 | High-d random data | **~1M points** | 5s, 26GB on A100-80GB (d=4, sparse threshold) |
 | Low-d manifold (topology-preserving) | **~1K points** | Density fixed by manifold geometry |
@@ -349,7 +349,7 @@ flash-ph builds on and complements several lines of work in computational persis
 **What flash-ph contributes that no prior method does:**
 - GPU edge enumeration (Triton) that produces a pre-thresholded sparse COO — never materializes the full O(n²) distance matrix
 - GPU Boruvka MST for H0 (parallel union-find)
-- Exact parallel edge collapse on the GPU (Triton), so the reduction only sees the collapsed graph
+- Exact parallel edge collapse on the GPU (Triton), so giotto-ph only reduces the collapsed graph for H1 + H2
 
 The CUDA boundary reducer uses simultaneous additions from the first
 column with each pivot. See [ALGORITHM.md](ALGORITHM.md) for the order
@@ -357,7 +357,7 @@ and the exact pruning criterion.
 
 ## Warmup
 
-The first call to `rips_persistence` pays Triton JIT compilation costs, plus Numba for the native H1 reducer and CPU simplex pairs (typically 5--15 seconds depending on GPU and kernel configuration). Subsequent calls reuse cached kernels. All benchmark numbers above exclude warmup.
+The first call to `rips_persistence` pays Triton JIT compilation costs, plus Numba for the H1 reduction and CPU simplex pairs (typically 5--15 seconds depending on GPU and kernel configuration). Subsequent calls reuse cached kernels. All benchmark numbers above exclude warmup.
 
 ## Run the current benchmarks
 

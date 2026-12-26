@@ -53,7 +53,7 @@ Before column reduction, the complex can be simplified by **edge collapse**: rem
 
 ## 3. flash-ph Pipeline: GPU Acceleration
 
-The automatic CUDA diagram pipeline runs edge enumeration, forest construction and edge collapse on the GPU, then reduces the collapsed graph with giotto-ph on the CPU. Explicit GPU queries use the original graph and the sparse column operations described in Section 8.
+The automatic CUDA diagram pipeline runs edge enumeration, forest construction and edge collapse on the GPU. H1 is then reduced natively, with apparent pairs on the GPU and the other columns on the CPU. H1 + H2 requests use giotto-ph on the collapsed graph. Explicit GPU queries use the original graph and the sparse column operations described in Section 8.
 
 ```
                     ┌─────────────────────────────────┐
@@ -77,8 +77,8 @@ The automatic CUDA diagram pipeline runs edge enumeration, forest construction a
                     └──────────────┬──────────────────┘
                                    │
                     ┌──────────────▼──────────────────┐
-                    │   COO matrix → giotto-ph (CPU)   │  one thread
-                    │   collapse_edges=False           │  → H1, H2 diagrams
+                    │   H1: native reducer (GPU + CPU) │  → H1 diagram
+                    │   H1 + H2: giotto-ph (CPU)       │  → H1, H2 diagrams
                     └─────────────────────────────────┘
 ```
 
@@ -173,11 +173,10 @@ first match or exhaustion, with no fixed degree cap.
 ### Stage 3c: Residual Column Reduction on the CPU
 
 `rips_h1_gpu_native` reduces the edges that are not apparent pairs. Automatic
-H1 diagrams use it when more than half of the edges survive the collapse in
-Stage 4, as in high-dimensional random data. They also use it when more than
-3,810,779 vertices have an edge, because giotto-ph's int64 triangle indices
-overflow there. In that case the explicit GPU reducer replaces giotto-ph as
-the fallback.
+H1 diagrams use it on the graph left by the collapse in Stage 4, or on the
+original graph when more than 3,810,779 vertices have an edge, because
+giotto-ph's int64 triangle indices overflow there. In the second case the
+explicit GPU reducer replaces giotto-ph as the fallback.
 
 ```
 For each edge e outside the forest that is not apparent (in reverse filtration order):
@@ -195,11 +194,23 @@ For diagrams, the working column is a bit set over all triangles under a
 An XOR flips one bit per entry of the added column, and finding the pivot reads
 one word per tree level. The working column is never merged or copied during
 the reduction. Apparent columns are read directly from the cofacet table, so
-only reduced columns are stored.
+only the other columns are stored.
+
+Most additions use apparent columns, which never change. The reduction therefore
+has two steps:
+
+1. Each remaining column adds apparent columns until its pivot belongs to none. Columns are independent here and run on up to 16 threads.
+2. One thread goes through the results in reverse filtration order and resolves pivots that two columns share.
+
+An apparent edge is the latest face of its triangle, so it enters after the
+edges of any working column that holds the triangle. Step 1 therefore only adds
+columns of later edges, which a reduction may do in any order, and the pairs are
+the same for any number of threads.
 
 The cost depends on the topology and no static metric predicts it. `auto`
 therefore stops once it has added more than 200 entries per edge of the graph,
-checked after each added column, and reduces the collapsed graph with giotto-ph. It does the same above 10,000,000 triangles.
+checked after each added column, and reduces the collapsed graph with giotto-ph. It does the same above the larger of
+10,000,000 triangles and 40 per edge, and if the triangles do not fit in free GPU memory.
 The limit counts work, not time, so the choice is reproducible.
 
 CPU simplex-pair queries keep the merge-based Numba reducer, which combines
@@ -244,9 +255,9 @@ the serial result. Graphs with at most 512 edges form a single block and
 are not collapsed. Graphs with a vertex degree above 2,048 skip the kernel
 and use giotto-ph's own collapse.
 
-For H1, if more than half of the edges survive, `auto` uses Stage 3c on the
-original graph. Otherwise the surviving edges form a COO matrix for
-`gph.ripser_parallel`, without isolated vertices. It runs on one thread. With giotto-ph 0.2.4 we saw runs on 8 or more threads
+For H1, `auto` sorts the surviving edges by their new values and uses Stage 3c.
+For H1 + H2, and if Stage 3c exceeds a limit, the surviving edges form a COO
+matrix for `gph.ripser_parallel`, without isolated vertices. It runs on one thread. With giotto-ph 0.2.4 we saw runs on 8 or more threads
 occasionally lose intervals on a sparse 50,000-point input.
 
 ## 3b. Čech H0 and H1
@@ -332,7 +343,7 @@ tied, also at the cutoff.
 | Triangle enumeration | implicit | $O(E \cdot \bar{d})$ parallel | GPU parallel |
 | Apparent pairs | $O(E)$ serial | $O(E)$ GPU scatter/search | GPU-parallel |
 | Edge collapse | — | one Triton program per edge, about 64 blocks | GPU parallel |
-| Reduction | $O(E_{res} \cdot \bar{c})$ | giotto-ph on the collapsed graph (CPU) | Fewer columns |
+| Reduction | $O(E_{res} \cdot \bar{c})$ | multithreaded on the collapsed graph (H1), giotto-ph (H1 + H2) | Fewer columns, parallel for H1 |
 
 Where:
 - $B$ = block size for edge enumeration (32)
@@ -347,7 +358,7 @@ Where:
 - The GPU evaluates many distance tiles concurrently and emits only qualifying edges.
 - Apparent pair detection is embarrassingly parallel
 - Boruvka MST has $O(E)$ parallelism per round
-- Parallel edge collapse leaves giotto-ph a much smaller graph when many edges are dominated
+- Parallel edge collapse leaves the reduction a much smaller graph when many edges are dominated
 
 **Loses** (dense regime, density > 40%, or high-dimensional random data where few edges collapse):
 - Column reduction becomes the bottleneck: $O(E_{res} \cdot \bar{c})$
@@ -474,7 +485,7 @@ For large-scale manifold data where global topology matters, use the **Flood com
 #### Hard Constraints
 
 1. **H2 vertex limit**: $n < 65{,}536$ (16-bit packing in int64 keys). Does not apply to H0/H1.
-2. Native H1 triangle enumeration checks its internal `max_triangles` limit (10,000,000 by default) before allocating the output arrays. This applies to the internal reducer on CUDA, its `auto` mode on CPU and the Numba fallback for degrees above 4,096. The explicit CPU reducer, including simplex-pair queries, has no triangle limit, but raises `MemoryError` if stored columns exceed 100 million entries. The CUDA link scanner and giotto-ph follow separate paths.
+2. Native H1 triangle enumeration checks its internal `max_triangles` limit before allocating the output arrays. This applies to the internal reducer on CUDA, its `auto` mode on CPU and the Numba fallback for degrees above 4,096. On CUDA the limit follows free memory at 300 bytes per triangle, and is at least 10,000,000. On CPU it is 10,000,000. The explicit CPU reducer, including simplex-pair queries, has no triangle limit, but raises `MemoryError` if stored columns exceed 100 million entries. The CUDA link scanner and giotto-ph follow separate paths.
 3. CSR adjacency uses signed int32 offsets and requires $2E \leq 2^{31}-1$. Available memory can impose a tighter limit.
 
 ## 7. Historical roofline analysis (A100-80GB, automatic backend)

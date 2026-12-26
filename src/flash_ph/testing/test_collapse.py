@@ -114,7 +114,7 @@ def test_graphs_too_large_for_giotto_stay_on_cuda(monkeypatch, work):
 
 
 @pytest.mark.parametrize("work", [None, 0])
-def test_poor_collapse_uses_the_native_reducer(monkeypatch, work):
+def test_collapsed_h1_uses_the_native_reducer(monkeypatch, work):
     from flash_ph import persistence, reduce_h1_gpu
 
     x = _points("uniform", 300, 16, 0).cuda()

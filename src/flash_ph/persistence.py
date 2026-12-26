@@ -12,7 +12,9 @@ import numpy as np
 import torch
 from torch import Tensor
 
-from flash_ph.rips import RipsFiltration, _as_points, _validate_cutoff, rips_filtration
+from flash_ph.rips import (
+    RipsFiltration, _as_points, _build_vertex_csr, _validate_cutoff, rips_filtration,
+)
 from flash_ph.boruvka import gpu_boruvka_mst, spanning_forest
 
 _VERTEX_PACK_BITS = 16
@@ -84,6 +86,15 @@ def _filtration_prefix(filt, size):
     )
 
 
+def _sorted_filtration(edge_i, edge_j, dist, n):
+    """Filtration of an edge list whose values are not in order."""
+    order = dist.argsort(stable=True)
+    edge_i, edge_j, dist = edge_i[order], edge_j[order], dist[order]
+    rank = torch.arange(order.numel(), dtype=torch.int32, device=order.device)
+    csr = _build_vertex_csr(edge_i, edge_j, rank, dist, n)
+    return RipsFiltration(edge_i, edge_j, dist, *csr, n)
+
+
 def _rips_h1_auto(filt, n, mst_idx, max_edge_length, device):
     """Automatic H1 on CUDA, on a prefix of the filtration if that is enough.
 
@@ -124,9 +135,8 @@ def _rips_h1h2_giotto(filt, n, max_dim, max_edge_length, device, mst_idx=None):
     The C++ reduction runs on one thread. With giotto-ph 0.2.4, 8 or more
     threads occasionally lose intervals on large sparse inputs.
 
-    With ``mst_idx`` given and ``max_dim=1``, a graph that hardly collapses on
-    CUDA goes to the native H1 reducer first. Graphs that giotto-ph cannot
-    index stay on CUDA.
+    With ``mst_idx`` given and ``max_dim=1``, a graph collapsed on CUDA goes to
+    the native H1 reducer first. Graphs that giotto-ph cannot index stay on CUDA.
     """
     if mst_idx is not None and max_dim == 1 and n > _GIOTTO_MAX_H1_VERTICES:
         touched = int((filt.vert_adj_ptr.diff() > 0).sum())
@@ -141,20 +151,21 @@ def _rips_h1h2_giotto(filt, n, max_dim, max_edge_length, device, mst_idx=None):
     edge_i, edge_j, dist = filt.edge_i, filt.edge_j, filt.edge_dist
     collapsed = False
     if edge_i.is_cuda:
-        from flash_ph.kernels.collapse import POOR_COLLAPSE, collapse_edges
+        from flash_ph.kernels.collapse import collapse_edges
 
         with torch.cuda.device(edge_i.device):
             result = collapse_edges(filt)
         if result is not None:
             edge_i, edge_j, dist = result
             collapsed = True
-            poor = edge_i.numel() > POOR_COLLAPSE * filt.edge_i.numel()
-            if mst_idx is not None and max_dim == 1 and poor:
+            if mst_idx is not None and max_dim == 1:
                 from flash_ph.reduce_h1_gpu import rips_h1_gpu_native
 
                 with torch.cuda.device(edge_i.device):
+                    small = _sorted_filtration(edge_i, edge_j, dist, n)
+                    forest = spanning_forest(small.edge_i, small.edge_j, n)
                     return [rips_h1_gpu_native(
-                        filt, n, mst_idx, max_edge_length, device,
+                        small, n, forest, max_edge_length, device,
                         fallback=lambda: _giotto_diagrams(
                             *result, n, 1, max_edge_length, device, collapse=False,
                         )[0],

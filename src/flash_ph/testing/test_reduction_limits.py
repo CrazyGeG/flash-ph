@@ -60,8 +60,6 @@ def test_chunk_outputs_do_not_retain_full_column_buffers():
 
 
 def test_triangle_limit_by_backend_and_device(complete_graph, monkeypatch):
-    from functools import partial
-
     from flash_ph import reduce_h1_gpu as native
     from flash_ph._limits import TriangleLimitExceeded
     from flash_ph.boruvka import gpu_boruvka_mst
@@ -74,8 +72,8 @@ def test_triangle_limit_by_backend_and_device(complete_graph, monkeypatch):
     mst, _ = gpu_boruvka_mst(f.edge_i, f.edge_j,
                              torch.arange(len(f.edge_i), device=device, dtype=torch.int32), f.n)
     args = (f, f.n, mst, 1.2, device)
-    monkeypatch.setattr(native, "triangle_enumerate",
-                        partial(triangle_kernel.triangle_enumerate, max_triangles=9))
+    monkeypatch.setattr(native, "_triangle_budget", lambda device: 9)
+    monkeypatch.setattr(native, "MAX_TRIANGLES", 9)
 
     def unexpected(*args, **kwargs):
         pytest.fail("over-budget input reached the triangle table")
@@ -94,9 +92,21 @@ def test_triangle_limit_by_backend_and_device(complete_graph, monkeypatch):
         assert len(pairs.birth_vertices) == len(f.edge_i) - len(mst)
         assert (pairs.death_vertices[:, 0] < 0).sum() == 1
 
-    def broken(*args):
+    def broken(*args, **kwargs):
         raise ValueError("unrelated failure")
 
     monkeypatch.setattr(native, "triangle_enumerate", broken)
     with pytest.raises(ValueError, match="unrelated failure"):
         native.rips_h1_gpu_native(*args, backend="auto")
+
+
+def test_triangle_budget_follows_free_memory(monkeypatch):
+    from flash_ph import reduce_h1_gpu as native
+    from flash_ph._limits import MAX_TRIANGLES
+
+    assert native._triangle_budget(torch.device("cpu")) == MAX_TRIANGLES
+    monkeypatch.setattr(torch.cuda, "memory_reserved", lambda device: 0)
+    monkeypatch.setattr(torch.cuda, "memory_allocated", lambda device: 0)
+    for free, budget in ((0, MAX_TRIANGLES), (30 * 10**9, 10**8), (10**13, (2**31 - 1) // 3)):
+        monkeypatch.setattr(torch.cuda, "mem_get_info", lambda device: (free, 10**13))
+        assert native._triangle_budget(torch.device("cuda")) == budget

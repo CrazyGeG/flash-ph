@@ -23,7 +23,7 @@ import numpy as np
 import torch
 from torch import Tensor
 
-from flash_ph._limits import TriangleLimitExceeded
+from flash_ph._limits import MAX_TRIANGLES, TriangleLimitExceeded
 from flash_ph.kernels.triangle_kernel import triangle_enumerate
 from flash_ph.persistence import SimplexPairs, _VALID_BACKENDS, _edge_vertices
 from flash_ph.rips import RipsFiltration
@@ -36,6 +36,21 @@ from flash_ph.rips import RipsFiltration
 # Entries added per edge before 'auto' switches to giotto-ph. Random clouds in
 # 5 to 50 dimensions needed fewer than 60.
 _MAX_WORK_PER_EDGE = 200
+# Triangles per edge above which 'auto' leaves a dense graph to giotto-ph.
+_MAX_TRIANGLES_PER_EDGE = 40
+# Peak device memory of the native H1 reducer.
+_BYTES_PER_TRIANGLE = 300
+
+
+def _triangle_budget(device: torch.device) -> int:
+    """Triangles that fit in free device memory, at least the default limit."""
+    if device.type != 'cuda':
+        return MAX_TRIANGLES
+    cached = torch.cuda.memory_reserved(device) - torch.cuda.memory_allocated(device)
+    free = torch.cuda.mem_get_info(device)[0] + cached
+    # Cofacet offsets are int32.
+    largest = torch.iinfo(torch.int32).max // 3
+    return max(MAX_TRIANGLES, min(largest, free // _BYTES_PER_TRIANGLE))
 
 
 def _ranked_triangles(filt: RipsFiltration, **limits):
@@ -159,21 +174,12 @@ def _build_cofacet_csr_h1(
     tri_idx = torch.arange(T, device=device).unsqueeze(1).expand(-1, 3)
     tri_idx = tri_idx.reshape(-1)
     edge_flat = face_ranks.reshape(-1).long()
-    trank_flat = tri_global_rank[tri_idx]
-
-    # Two-level stable sort: primary=edge_rank, secondary=tri_global_rank
-    perm = trank_flat.argsort(stable=True)
-    perm = perm[edge_flat[perm].argsort(stable=True)]
-
-    cofacet_data = trank_flat[perm].to(torch.int32)
-
-    # CSR offsets via scatter_add
-    counts = torch.zeros(E, dtype=torch.int32, device=device)
-    edge_sorted = edge_flat[perm].to(torch.int32)
-    counts.scatter_add_(0, edge_sorted.long(),
-                        torch.ones(3 * T, dtype=torch.int32, device=device))
-    offsets = torch.zeros(E + 1, dtype=torch.int32, device=device)
-    offsets[1:] = counts.cumsum(0)
+    # Sort by edge, then by triangle.
+    key = (edge_flat << 32 | tri_global_rank[tri_idx]).sort().values
+    del tri_idx, edge_flat
+    cofacet_data = (key & 0xFFFFFFFF).to(torch.int32)
+    offsets = torch.searchsorted(
+        key, torch.arange(E + 1, device=device) << 32).to(torch.int32)
 
     return offsets, cofacet_data
 
@@ -439,11 +445,15 @@ def rips_h1_gpu_native(
     # Reuse the count pass on CUDA and in the high-degree Numba path.
     # A collapsed graph cannot supply identities on the original complex.
     # The explicit CPU reducer has no fallback, so host memory is its only bound.
-    limits = {}
     if backend == 'gpu' and edge_i.device.type == 'cpu':
-        limits['max_triangles'] = torch.iinfo(torch.int64).max
+        budget = torch.iinfo(torch.int64).max
+    else:
+        budget = _triangle_budget(edge_i.device)
+    if backend == 'auto':
+        budget = min(budget, max(MAX_TRIANGLES, _MAX_TRIANGLES_PER_EDGE * E))
     try:
-        triangles, tri_max_rank, tri_sort_perm = _ranked_triangles(filt, **limits)
+        triangles, tri_max_rank, tri_sort_perm = _ranked_triangles(
+            filt, max_triangles=budget)
     except TriangleLimitExceeded:
         if backend != 'auto':
             raise

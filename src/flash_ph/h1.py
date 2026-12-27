@@ -216,8 +216,10 @@ def _first_limit(late: Late):
     return limit, pairs[critical], square[critical], lengths, graph if limit == start else None
 
 
-def _last_death(kind, points: Tensor, cutoff: float) -> float:
-    """All H1 classes that a sample of the points shows are dead below this square.
+def last_death(kind, points: Tensor, cutoff: float, bars) -> float:
+    """All classes that a sample of the points shows are dead below this square.
+
+    ``bars`` gives merge lengths and the bars of each dimension. Only the last one counts.
 
     A cycle through points of the sample that bounds there also bounds in the whole
     cloud. So this is a bound for its class, and a good guess for others. Zero without a
@@ -228,7 +230,7 @@ def _last_death(kind, points: Tensor, cutoff: float) -> float:
     generator = torch.Generator(points.device).manual_seed(0)
     some = torch.randperm(len(points), device=points.device, generator=generator)
     some = some[:_SAMPLE].sort().values
-    last = _h0_h1(Late(kind, points[some], cutoff))[1][:, 1]
+    last = bars(Late(kind, points[some], cutoff))[-1][:, 1]
     if not len(last) or last.isinf().any():
         return 0.0
     # Above all triangles of this value, which may have been rounded.
@@ -236,10 +238,10 @@ def _last_death(kind, points: Tensor, cutoff: float) -> float:
     return kind.square(float(torch.nextafter(last, last.new_tensor(math.inf))))
 
 
-def _beyond(graph: Graph, limit: float, late: Late, most: float):
+def _beyond(graph: Graph, limit: float, late: Late, most: float, search=None):
     """Needed triangles with values from ``limit`` on, or None if that takes too long.
 
-    The longest edges have at least 3/4 of that value for Čech, and all of it for Rips.
+    A ``search`` on listed pairs may replace ``late_triangles``. The longest edges have at least 3/4 of that value for Čech, and all of it for Rips.
     The points near each such pair that near neighbours leave are scanned, in all at most
     ``most`` blocks of them. Returns the corners and the values, ascending.
     """
@@ -251,7 +253,7 @@ def _beyond(graph: Graph, limit: float, late: Late, most: float):
             if sum(map(late.work, parts)) > most:
                 return None
         corners, square = map(torch.cat, zip(*(
-            late.kind.late_triangles(late, pairs) for pairs in parts)))
+            (search or late.kind.late_triangles)(late, pairs) for pairs in parts)))
     except TooMany:
         return None
     keep = square >= limit
@@ -401,7 +403,7 @@ def _plan(late: Late, pairs: Pairs, E: int, limit: float, lengths: _Lengths):
         count = max(count, kind.further * lengths.count(kind.square(float(pairs.birth[-1]))))
     longer = lengths.quantile(count)
     # A sample may tell when those die that started long ago. Later triangles do not matter.
-    guess = _last_death(kind, late.points, cutoff)
+    guess = last_death(kind, late.points, cutoff, h0_h1)
     left = pairs.birth[(pairs.killer < 0) & (pairs.births < E)]
     if len(left) and kind.square(float(left[-1])) < limit / 4:
         longer = max(longer, guess)
@@ -416,7 +418,7 @@ def _plan(late: Late, pairs: Pairs, E: int, limit: float, lengths: _Lengths):
     return stops, most, min(longer, largest)
 
 
-def _h0_h1(late: Late) -> tuple[Tensor, Tensor]:
+def h0_h1(late: Late) -> tuple[Tensor, Tensor]:
     """Values at which components merge, ascending, and the unsorted H1 bars.
 
     ``late`` has the points and the cutoff, and searches pairs that a graph leaves out.
@@ -502,8 +504,12 @@ def diagrams(kind, points: Tensor, cutoff: float, max_dim: int = 1) -> list[Tens
         points = points[edges.spatial_order(points)].contiguous()
     late = Late(kind, points, cutoff)
     try:
-        if max_dim:
-            merges, *found = _h0_h1(late)
+        if max_dim == 2:
+            from flash_ph.h2 import h0_h1_h2
+
+            merges, *found = h0_h1_h2(late)
+        elif max_dim:
+            merges, *found = h0_h1(late)
         else:
             merges, found = kind.value(_h0(late)), []
     except torch.cuda.OutOfMemoryError as error:

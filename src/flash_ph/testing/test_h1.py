@@ -204,6 +204,14 @@ def test_out_of_memory(monkeypatch, kind):
         persistence(kind, cloud("normal", 50, 2, 0))
 
 
+def test_h1_does_not_depend_on_max_dim(kind):
+    for name, n, d, share in (("normal", 300, 3, .2), ("sphere", 200, 3, 1), ("near-grid", 100, 4, 1)):
+        x = cloud(name, n, d, 1)
+        r = radius(x, share)
+        found = (rips_persistence(x, 2 * r, 2) if kind == "rips" else cech_persistence(x, r, 2))
+        assert same(found[:2], persistence(kind, x, r))
+
+
 def test_loops_that_die_late(monkeypatch, kind):
     """A long loop without outliers."""
     x = cloud("circle", 800, 2, 2)

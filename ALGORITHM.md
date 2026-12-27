@@ -78,10 +78,13 @@ spanning forest ──► gradient flow ──► pairing ──► any class le
 | `h1.py` | The loop above, boundaries |
 | `late.py`, `kernels/late.py` | Search beyond the graph, for both |
 | `boruvka.py`, `kernels/gradient.py` | Spanning forest, gradient flow |
-| `_h1_pairs.py`, `kernels/pairing.py` | Pairing of births with triangles |
+| `_h1_pairs.py`, `kernels/pairing.py` | Pairing of births with triangles or tetrahedra |
+| `h2.py`, `kernels/h2.py` | The same for H2: flow through tetrahedra, second pairing |
+| `rips_h2.py`, `kernels/rips_h2.py` | Links of edges for Rips H2 |
+| `cech_h2.py`, `kernels/cech_h2.py` | Balls without inner points for Čech H2 |
 
-Section 3.7 describes the other backends: giotto-ph after an edge collapse, which
-automatic H1 + H2 diagrams use as well, and explicit simplex queries.
+Section 3.9 describes the other backends: giotto-ph after an edge collapse, and explicit
+simplex queries.
 
 ### 3.1 Tiles, lengths and neighbour lists
 
@@ -331,9 +334,176 @@ Reading a block for one pair takes about 4 ns on an A40, and so does an edge of 
 if points have many neighbours. The number of blocks near the open pairs, estimated from a
 sample, decides between the scans and a larger graph.
 
-### 3.7 Other backends
+### 3.7 Rips H2
 
-**Edge collapse and giotto-ph.** `backend="giotto"`, and `"auto"` for H1 + H2, collapse the edges on the GPU first. At
+A new simplex at edge $pq$ is $pq$ joined to a simplex of its link $L$ (with the empty one for
+$pq$ itself). Here $L$ also has all triangles and larger simplices of earlier edges between common
+neighbours. Modulo earlier simplices, the boundary is that of the link simplex, so the
+relative homology of this step in dimension $k$ is the reduced homology of $L$ in dimension
+$k - 2$. This holds in any order of the edges that refines the lengths. A triangle is **critical**
+if it ends an H1 class or starts an H2 class. There is one for each further component of $L$, the
+same as the needed ones of Section 3.2, and tetrahedra are only needed for generators
+of $H_1(L)$. If one point sees all others, $L$ is a cone, and $pq$ adds nothing.
+
+**Forest of a link.** One program per edge starts at a member near the middle. All
+members that it sees are its children. The others are inserted one by one, each next to the
+members that are already there. The neighbours of a new vertex $x$ among them may form several
+components. One edge to the first of them makes a parent, and one edge to each further component
+is a **chord**. Edges to other vertices of the same component differ from the kept one by
+triangles on $x$ along a path. So the fundamental cycles of the chords span $H_1(L)$. A vertex
+without such neighbours waits, and starts a new component once no other vertex has any.
+
+In dense graphs the link is a row of bits, as in Section 3.3. The first of the growing graphs
+in which $p$ and $q$ have a common neighbour gives one near the middle. If it does not see all
+others in the last graph without $pq$, the neighbours next to $p$ and $q$ are tried as well,
+which see more on spheres. Many points then join the parent of the point before. If
+that one also sees all their other neighbours, one row of bits per point settles it. For 4,000
+points on a sphere without a cutoff this reduces the time from 13.6 to 0.23 s.
+
+**Flow of triangles.** $pq$ is paired with the triangle on the first root $a$, and every
+triangle $pqx$ of a vertex that is no root with the tetrahedron $pqxw$ on its parent $w$. In boundaries, $pqx$
+is replaced by $pqw + pxw + qxw$, where the last two have an earlier longest edge. $pqa$ drops
+out, and further roots are the critical triangles. For a chord $xy$, the four faces of $pqxy$
+flow down in this way, with one warp and a stack in memory per chord. Only parents other than
+the first root are stored.
+
+**Two reductions.** The boundaries of the critical triangles are reduced as in H1. Those that end
+a class have independent boundaries, and every other critical triangle has a unique completion
+to a cycle by such triangles before it. So cycles are determined by their other coordinates, and the
+rows of the triangles that end H1 classes can be dropped. What is left are the H2 births, and the
+pairing of Section 3.4 is run a second time, with chords in place of triangles. The chords
+are used in parts, the earliest first, until every H2 birth in the graph has its death. Later
+ones can have very long boundaries. On a sphere, many of them surround it.
+
+For 20,000 points in the unit cube with 1.3 million edges and 318 million tetrahedra, 3,382
+chords remain, and H0, H1 and H2 take 20 ms on an A40.
+
+**Stopping early.** Only an edge with a disconnected link can start an H2 class or end an H1
+class. If no later link is disconnected and no H2 class is left, the later critical edges
+complete all three diagrams. The search of Section 3.6 looks for such links. It also lists
+connected ones when float32 is too coarse, so those that it finds are searched once more in float64,
+one by one. On closed surfaces, links of long pairs are wide rings without a centre, and very many
+pairs stay open. For up to 8,192 points, the search for H1 in a graph of all pairs decides then, with
+the rows of bits of Section 3.3. It orders later edges in another way if their lengths agree, so
+equal ones rule it out. If a link is disconnected, or if no search is fast enough,
+the graph is extended to about four times as many edges. If all H2 classes left started below half
+of the current limit, it is extended at least up to the last H2 death in a sample. So clouds
+without a cutoff are fast if no void lives long. An outlier or a distant cluster may
+need a graph with all pairs up to its distance. For 20,000 uniform points in the unit cube and no
+cutoff, 2 million of 200 million pairs are enough, and all three diagrams take 0.12 s.
+
+### 3.8 Čech H2
+
+The proofs here hold for any points, also if several subsets of them have the same ball.
+
+**Balls.** Simplices with the same minimum enclosing ball enter together. They are exactly
+the subsets of the points in that ball that contain one of its supports. If a point $s$ lies
+strictly inside the ball, it belongs to no support, so adding or removing $s$ pairs all of them
+(Bauer and Edelsbrunner, [arXiv:1312.1231](https://arxiv.org/abs/1312.1231); Bjerkevik,
+Giunti, Schenfisch and Scolamiero, [arXiv:2612.07128](https://arxiv.org/abs/2612.07128)).
+For points in general position and up to dimension three, this leaves edges, acute triangles, and
+tetrahedra around their centre, whose balls have no point inside. With ties, right triangles and
+flat tetrahedra can remain as well.
+
+**Parents.** In boundaries, a triangle $abc$ with a point $s$ inside its ball becomes
+$abs + acs + bcs$, which have smaller balls. An obtuse triangle $abx$ with the longest edge $ab$
+has the ball of $ab$. With a point $m$ inside, it becomes $axm + bxm$, and $abm$ drops out with
+$ab$. These choices need not agree with one point per ball. A parent may have longer edges to
+the triangle than its own, so the longest edge of each new triangle is found again.
+
+**Tetrahedra that can be left out.** Let $s$ lie strictly inside the ball of a tetrahedron $Q$, and
+let all triangles with this ball have parents or drop out. Add to $Q$ the tetrahedra that are
+paired with triangles in its boundary, the latest first. What is left of this ball in the
+boundary are triangles $pqm$ that drop out with their longest edge. Modulo smaller balls, the
+boundary of each is just $pq$, and these edges differ. The sum has no boundary, so there are no such
+triangles in it. It is then a cycle modulo smaller balls, and joining it to $s$ bounds
+it. So the boundary of $Q$, after replacing triangles by parents, is a sum of earlier ones.
+
+**The rule for H1 is not enough.** If three earlier triangles through a fourth point have the same
+boundary as a triangle, it ends no H1 class. But the four of them bound a tetrahedron, whose
+H2 class can start right there. So only inner points can rule out triangles here. For a
+tetrahedron $Q$ and any fifth point, it is enough that the other four tetrahedra come earlier,
+because their boundaries add up to $\partial Q$.
+
+**Coordinates.** Let $pq$ be the longest edge of a tetrahedron, $L = |pq|^2$, and $T$ the limit for
+squared diameters. Take $|pq|$ as unit, the midpoint as origin, and write a point as $(u, z)$ with
+$q$ at $(1/2, 0)$. With its squares $a, b$ to $p, q$,
+
+$$ u = \tfrac{a-b}{2}, \qquad g = \tfrac{a+b-1}{2}, \qquad f = |z|^2 = \tfrac14 + g - u^2, \qquad
+c_{xy} = z_x \cdot z_y = \tfrac14 + \tfrac{g_x + g_y - |xy|^2}{2} - u_x u_y. $$
+
+A ball with $p$ and $q$ on its sphere has the centre $(0, h)$ and the squared diameter $1 + 4|h|^2$,
+and a point is strictly inside if $g < 2 h \cdot z$. For the smallest ball of four points,
+$4|h|^2 \le W = \min(1/2, T/L - 1)$. For two points $x, y$ let
+
+$$ D = f_x f_y - c^2, \qquad A = g_x f_y - g_y c, \qquad B = g_y f_x - g_x c, \qquad
+P = g_x A + g_y B. $$
+
+If $p, q, x, y$ support a ball, the weights of $x$ and $y$ in the centre are $A / 2D$ and $B / 2D$,
+all four weights are positive, and $4|h|^2 = P / D$. If not, the ball is that of a face.
+
+**Search.**
+
+1. A point with $g < 0$ and $g^2 > W f$ is inside all these balls, and settles $pq$. In dense
+   graphs, one warp per edge first tries 32 near neighbours of $p$, or 64 with more than three
+   coordinates. This settles most edges.
+2. One program per other edge takes the common neighbours up to $4L/3$. Let $s$ be the point deepest
+   in the ball of $pq$, and consider balls with neither $s$ nor $x$ inside. Write $A_s$ and $A_x$ for
+   $A$ and $B$ of the points $s$ and $x$. If $A_s < 0$, and $x$ is on the sphere or $A_x < 0$, then $2h \cdot (A_s z_s + A_x z_x) \ge P$. This vector has
+   the squared length $DP$, so $4|h|^2 \ge P / D$. On the other hand, each weight is at most
+   $(1 - 4|h|^2) / 2$, because the distances to a point of the support are at most 1. If $x$ has
+   a larger $g$ than $y$, this gives $4|h|^2 \le 2 g_x / (1 + 2 g_x)$. So $pqx$ is only
+   tried as a base if both bounds leave room.
+3. In space, $h$ has two coordinates, along $z_s$ and perpendicular to it. Every point of the list
+   that is not inside gives a linear inequality for them. Three rounds of intersecting intervals
+   often leave nothing.
+4. Bases without a chance also need $s$ inside their own ball, as a parent. The points that
+   gave the best bounds stay in the list, because one of them is inside the ball of every triangle
+   that violates them.
+5. One program per base $pqx$ finds the deepest point in its ball, and tries each point $y$ with
+   $g_y \le g_x$ as fourth vertex. A point $s$ is inside the ball of $pqxy$ if
+   $D g_s < A c_{xs} + B c_{ys}$. One look-up of $|ys|$ tests $s$ against $y$ and $y$ against $s$.
+
+Triangles without a parent are the rows of the first matrix. The flow and the two reductions
+are those of Section 3.7, with tetrahedra in place of chords.
+
+**Margins.** Points count as inside only if they are so by a multiple of
+$m = (d + 8)\, 2^{-47}$, in units of $L$. That is 64 times the error of the float64 squares.
+
+| Decision (`kernels/cech_h2.py`) | Margin |
+|---|---:|
+| $s$ is inside the ball of $pq$, and the parent of its obtuse triangles | $m$ |
+| $s$ is inside the ball of a triangle, and its parent | $8m$ |
+| $pqx$ is so obtuse that it needs no search of its own | $64m$ |
+| $s$ is inside all balls on $pq$, or no ball on $pqx$ is left | $128m$ |
+| $s$ is inside the ball of a tetrahedron, which is left out | $256m$ |
+
+They grow from the edge to the triangle and then to the tetrahedron, so that a
+tetrahedron is only left out if all triangles with the same ball have parents or drop out. If a
+margin kept more triangles than tetrahedra, false classes would live on. So near ties, as for
+points on a common sphere, only cost time. Section 7 describes the rounding of the values.
+
+For a nearly right triangle, $s$ can be inside the ball by such a margin while the balls of the three
+other faces are smaller by less than one digit of float64. If the rounded value of one of them is
+larger and lies beyond the cutoff or the next float32 radius, the triangle stays without
+a parent, and all tetrahedra on it go to the reduction.
+
+**Stopping early.** Only a triangle without a point inside its ball can end an H1 class or start an
+H2 class. The graph is enough if no H2 class is left and no such triangle follows. The search of
+Section 3.6 decides that, if only points inside the ball of a triangle rule it out. Rule 3 is not
+allowed here. With the squares $L = |pq|^2$, $a = |qr|^2$ and $b = |pr|^2$ of an acute triangle, the
+corners have the weights $a(L + b - a)$, $b(L + a - b)$ and $L(a + b - L)$ for the centre, and $s$
+is inside the ball if its squares to $p$, $q$ and $r$, multiplied by them, add up to less than $2Lab$.
+Finding every death needs a graph up to the last one, whose size grows with the
+dimension of the data. With fewer than three coordinates, a union of balls has no H2.
+
+For 100,000 points in the unit cube and a radius of 0.03, there are 171,734 H2 bars, and all three
+diagrams take 0.14 s on an A40. In float32 they equal those of an alpha complex in exact
+arithmetic.
+
+### 3.9 Other backends
+
+**Edge collapse and giotto-ph.** `backend="giotto"` collapses the edges on the GPU first. At
 time $t$, edge $uv$ is dominated if one common neighbour is adjacent to every other common
 neighbour. An edge that stays dominated from its insertion onward can be deleted. giotto-ph
 applies this rule serially. The Triton kernel takes blocks of descending edge rank, about 64 per
@@ -397,13 +567,13 @@ Where:
 
 **Wins**
 - The GPU evaluates many distance tiles concurrently and emits only qualifying edges.
-- The link of every edge is searched independently, and few triangles are needed.
+- The link of every edge is searched independently, and few triangles and tetrahedra are needed.
 - Without a cutoff, most pairs of points are never listed if the classes die early.
 
 **Loses**
 - A few hundred points take 5 to 8 ms, because every step waits for the GPU. CPU programs are faster for clouds that small.
 - In high intrinsic dimension, a large share of the edges has needed triangles, and the pairing becomes the bottleneck. One CPU thread reduces what the GPU leaves of the matrix.
-- Automatic H1 + H2 diagrams collapse edges on the GPU, but giotto-ph reduces them on one CPU thread.
+- H2 classes that die late need a graph with all edges up to their death.
 
 ## 5. Correctness Guarantees
 
@@ -477,8 +647,9 @@ columns in a pool and raise `MemoryError` if it exceeds its capacity.
    $2^{31}-1$ needed triangles or chords. The number of all triangles and tetrahedra does not
    matter. Every edge needs an end with at most 32,768 earlier neighbours, unless near
    neighbours or bit rows settle it. Otherwise `MemoryError` is raised.
-2. H2 packs vertices into 16 bits and needs $n < 65{,}536$. CPU simplex-pair queries raise `OverflowError` above $(2^{31}-1)/3$ triangles and
-   `MemoryError` if stored columns exceed 100 million entries. Explicit GPU diagrams and simplex queries use parallel
+2. CPU simplex-pair queries raise `OverflowError` above $(2^{31}-1)/3$ triangles and
+   `MemoryError` if stored columns exceed 100 million entries. Pair queries for H2 pack vertices
+   into 16 bits and need $n < 65{,}536$. Explicit GPU diagrams and simplex queries use parallel
    sparse column operations, whose cost depends on the number of unresolved pivots, the length of
    dependent chains, and the size of intermediate supports.
 3. Without a cutoff, H1 is fast if its classes die early or if few pairs beyond the graph stay
@@ -724,7 +895,7 @@ Lockfree multicore C++ implementation of ripser + GUDHI edge collapse. Establish
 
 Shows that "dominated" edges in a flag complex can be removed using only the 1-skeleton, preserving persistent homology. Reduces edge count by 66-86% as a preprocessing step. Implemented in GUDHI and giotto-ph.
 
-flash-ph runs its own exact parallel version on CUDA (Section 3.7). CPU diagrams use giotto-ph's `collapse_edges=True`.
+flash-ph runs its own exact parallel version on CUDA (Section 3.9). CPU diagrams use giotto-ph's `collapse_edges=True`.
 
 - Boissonnat, J.-D. and Pritam, S. "Edge Collapse and Persistence of Flag Complexes." *SoCG*, 2020.
 
@@ -732,7 +903,7 @@ flash-ph runs its own exact parallel version on CUDA (Section 3.7). CPU diagrams
 
 For each edge, takes the common neighbours joined to both ends by earlier edges (the lune) and keeps one triangle per connected component. Theorem 4.1 shows that degree-1 persistence stays the same, and an appendix treats higher degrees. The authors' CPU implementation is EuclideanPH1.
 
-flash-ph uses this rule in two places. Automatic CUDA diagrams search the components of every link (Section 3.3), and explicit H2 queries prune tetrahedra by components. The gradient flow of Section 3.4 follows the second paper below in replacing edges along a discrete gradient.
+flash-ph uses this rule in two places. Automatic CUDA diagrams search the components of every link (Section 3.3), and explicit H2 queries prune tetrahedra by components. The gradient flow of Section 3.4 follows the second paper below in replacing edges along a discrete gradient. The forests of Section 3.7 extend the idea to H2, with one tetrahedron per generator of the homology of a link instead of one per component of the link of a triangle.
 
 - Koyama, M. A., Mémoli, F., Robins, V., and Turner, K. "Computation of degree-1 persistent homology on larger point-clouds using the Reduced Vietoris-Rips filtration." [arXiv:2307.16333](https://arxiv.org/abs/2307.16333), 2023, revised 2026.
 - Koyama, M. A., Robins, V., and Turner, K. "The distilled Vietoris Rips filtration for persistent homology and a new memory efficient algorithm." [arXiv:2412.07805](https://arxiv.org/abs/2412.07805), 2024.

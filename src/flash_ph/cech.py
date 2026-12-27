@@ -1,11 +1,11 @@
-"""Exact Čech persistent homology (H0 + H1) on CUDA.
+"""Exact Čech persistent homology through H2 on CUDA.
 
 The value of a simplex is the radius of its minimum enclosing ball. Edges with
 a point inside their ball and obtuse triangles are removed by a discrete gradient
 (Bjerkevik, Giunti, Schenfisch and Scolamiero 2026). A triangle is also dropped
 if three triangles of smaller value through a fourth point have the same boundary.
 This module applies these tests in the neighbour lists of a graph, and ``h1.py`` has
-the rest, which it shares with Rips.
+the rest, which it shares with Rips. H2 needs more triangles, see ``cech_h2.py``.
 
 Internally all values are squared ball diameters in float64.
 """
@@ -158,6 +158,12 @@ class Cech:
         return Search(faces, triangles[keep][order], ball)
 
     @staticmethod
+    def tetrahedra(*args):
+        from flash_ph.cech_h2 import search
+
+        return search(*args)
+
+    @staticmethod
     def settle(late: Late, pairs: Tensor) -> Tensor:
         """Pairs that a few points near their middle do not rule out as longest edges.
 
@@ -224,7 +230,7 @@ class Cech:
 def cech_persistence(
     points, max_radius: float = float("inf"), max_dim: int = 1,
 ) -> list[Tensor]:
-    """Exact Čech persistent homology (H0 + H1) over Z/2 on CUDA.
+    """Exact Čech persistent homology through H2 over Z/2 on CUDA.
 
     A simplex enters at the radius of its minimum enclosing ball. This is the
     filtration of the union of balls of that radius around the points.
@@ -236,30 +242,31 @@ def cech_persistence(
     points : (n, d) array-like
         Point cloud coordinates. NumPy arrays are moved to CUDA.
     max_radius : float
-        Maximum radius (strict < inequality). Default: no limit. Large
-        clouds with more than 64 coordinates need one.
+        Maximum radius (strict < inequality). Default: no limit. With H2, outliers
+        and distant clusters need one, and so do large clouds with more than 64 coordinates.
     max_dim : int
-        0 (H0 only) or 1 (H0 + H1). Default 1.
+        Highest dimension, 0, 1 or 2. Default 1.
 
     Returns
     -------
     list[Tensor]
         One diagram per dimension, each (K, 2) float32, sorted by (birth, death).
-        Classes alive at ``max_radius`` have death ``inf``. H1 bars whose
+        Classes alive at ``max_radius`` have death ``inf``. H1 and H2 bars whose
         endpoints agree in float32 are omitted.
 
     Notes
     -----
     The search uses neighbour lists of a graph, which take about 140 bytes per edge.
-    Without a radius, or with a large one, the shortest pairs usually suffice.
+    Without a radius, or with a large one, the shortest pairs usually suffice for H1.
+    H2 needs all pairs up to its last death, and lists of their common neighbours.
 
     Squared lengths are float64 sums. Simplices whose exact values differ by less
     than their rounding error count as tied, also at the cutoff.
     """
     if not max_radius >= 0:
         raise ValueError(f"max_radius must be non-negative, got {max_radius}")
-    if max_dim not in (0, 1):
-        raise ValueError(f"max_dim must be 0 or 1, got {max_dim}")
+    if max_dim not in (0, 1, 2):
+        raise ValueError(f"max_dim must be 0, 1 or 2, got {max_dim}")
     points = _as_points(points)
     if not points.is_cuda:
         raise RuntimeError("cech_persistence requires CUDA, please move the points there")

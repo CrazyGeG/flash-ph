@@ -1,8 +1,7 @@
 """Public API for Vietoris-Rips persistent homology (H0 + H1 + H2).
 
-Automatic H0 and H1 diagrams on CUDA come from ``rips_h1.py``. Pair queries and
-explicit GPU diagram requests use batched boundary reduction. Automatic H1 + H2
-diagrams collapse edges on CUDA before giotto-ph reduction.
+Automatic diagrams on CUDA use the edge links in ``rips_h1.py`` and ``rips_h2.py``.
+Pair queries and explicit GPU diagram requests use batched boundary reduction.
 """
 from __future__ import annotations
 
@@ -119,14 +118,15 @@ def _giotto_diagrams(
 # Public API
 # ---------------------------------------------------------------------------
 
-def _prepare_rips_points(points, max_dim):
+def _prepare_rips_points(points, max_dim, *, auto=False):
     points = _as_points(points)
     if max_dim not in (0, 1, 2):
         raise ValueError(f"max_dim must be 0, 1, or 2, got {max_dim}")
-    if max_dim == 2 and points.shape[0] >= (1 << _VERTEX_PACK_BITS):
+    if max_dim == 2 and not (auto and points.is_cuda) and (
+            points.shape[0] >= (1 << _VERTEX_PACK_BITS)):
         raise ValueError(
             f"H2 requires n < {1 << _VERTEX_PACK_BITS} (16-bit vertex packing), "
-            f"got n={points.shape[0]}. Use max_dim=1 or fewer points."
+            f"got n={points.shape[0]}. Automatic diagrams of points on CUDA have no such limit."
         )
     return points
 
@@ -165,15 +165,15 @@ def rips_persistence(
     max_edge_length : float
         Maximum edge length (strict < inequality), or ``math.inf``. Automatic
         diagrams on CUDA are often fast without a cutoff, up to 64 coordinates.
-        H2 and all other backends need a sparse graph.
+        With H2, outliers and distant clusters need one. All other
+        backends need a sparse graph.
     max_dim : int
         0 (H0 only), 1 (H0 + H1), or 2 (H0 + H1 + H2). Default 1.
-        H2 uses 16-bit vertex packing internally, requiring n < 65536.
+        H2 requires n < 65536 except with automatic diagrams on CUDA.
     backend : str
-        Higher-dimensional reduction on CUDA. For H1 alone, ``'auto'``
-        (default) finds critical triangles on the GPU and pairs them on the
-        CPU. ``'giotto'``, and ``'auto'`` for H1 + H2, collapse edges on the
-        GPU, then reduce with giotto-ph.
+        On CUDA, ``'auto'`` (default) searches edge links on the GPU and
+        reduces the remaining boundaries on the GPU and CPU. ``'giotto'``
+        collapses edges on the GPU, then reduces with giotto-ph.
         Use ``'gpu'`` for Triton link scans and sparse GPU reduction
         through H2. CPU diagrams use giotto-ph throughout.
 
@@ -197,7 +197,7 @@ def rips_persistence(
     if backend not in _VALID_BACKENDS:
         raise ValueError(f"backend must be one of {_VALID_BACKENDS}, got {backend!r}")
     max_edge_length = _validate_cutoff(max_edge_length)
-    points = _prepare_rips_points(points, max_dim)
+    points = _prepare_rips_points(points, max_dim, auto=backend == "auto")
     device = points.device
     n = points.shape[0]
 
@@ -217,7 +217,7 @@ def rips_persistence(
             for _ in range(max_dim)
         ]
 
-    if device.type == "cuda" and max_dim <= 1 and backend == "auto":
+    if device.type == "cuda" and backend == "auto":
         from flash_ph.rips_h1 import rips_h1
 
         with torch.cuda.device(device):

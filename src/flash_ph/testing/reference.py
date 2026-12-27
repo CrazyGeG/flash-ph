@@ -51,7 +51,32 @@ def _below(kind, square, r):
     return below | (square == 0) & (r > 0)
 
 
-def _reduced(kind, n, edges, square, triangles, value):
+def _tetrahedron(square, last):
+    """Squared diameter, from six squared sides and the largest face value.
+
+    A proper support lies on a face. Otherwise solve twice the Gram matrix
+    at the first corner against its three squared distances to the others.
+    """
+    # The numerator has degree four in squares. Keep it in range
+    # even for points near either end of the float32 exponent range.
+    scale = 1
+    if not isinstance(last, Fraction) and last and not 2.0 ** -220 < last < 2.0 ** 220:
+        scale = 2.0 ** math.frexp(last)[1]
+        square = [s / scale for s in square]
+    a, b, c, d, e, f = square
+    x, y, z = a + b - d, a + c - e, b + c - f
+    u, v, w = 4 * b * c - z * z, 4 * a * c - y * y, 4 * a * b - x * x
+    h, i, j = y * z - 2 * c * x, x * z - 2 * b * y, x * y - 2 * a * z
+    det = 2 * a * u + x * h + y * i
+    p, q, s = a * u + b * h + c * i, a * h + b * v + c * j, a * i + b * j + c * w
+    # The ball of a flat one is that of a face, but rounding could hide this.
+    flat = not isinstance(last, Fraction) and det <= 2.0 ** -40 * 8 * a * b * c
+    if flat or min(p, q, s, det - p - q - s) <= 0:
+        return last
+    return max(last, scale * (2 * (a * p + b * q + c * s) / det))
+
+
+def _reduced(kind, n, edges, square, triangles, value, max_dim, r):
     """Bars by dimension. Edges and triangles are sorted, triangles are rows of edges."""
     unit = (lambda v: float(np.float32(math.sqrt(v)))) if kind == "rips" else (
         lambda v: float(np.float32(math.sqrt(v) / 2)))
@@ -88,11 +113,42 @@ def _reduced(kind, n, edges, square, triangles, value):
             death = unit(value[count - column.bit_length()])
         if unit(square[e]) < death:
             h1.append((unit(square[e]), death))
-    return sorted(h0), sorted(h1)
+    if max_dim == 1:
+        return sorted(h0), sorted(h1)
+    assert max_dim == 2
+    # Reduce ordinary simplex boundaries, indexing faces by their vertices.
+    index = {tuple(sorted({v for e in row for v in edges[e]})): t
+             for t, row in enumerate(triangles)}
+    lengths = dict(zip(edges, square))
+    columns = []
+    for simplex in combinations(range(n), 4):
+        faces = [index.get(face, -1) for face in combinations(simplex, 3)]
+        if min(faces) >= 0:
+            ball = value[max(faces)]
+            if kind == "cech":
+                ball = _tetrahedron([lengths[e] for e in combinations(simplex, 2)], ball)
+                if not _below(kind, float(ball), r):
+                    continue
+            columns.append((ball, faces))
+    basis, h2 = {}, []
+    for ball, faces in sorted(columns):
+        column = sum(1 << t for t in faces)
+        while column and column.bit_length() - 1 in basis:
+            column ^= basis[column.bit_length() - 1]
+        if column:
+            birth = column.bit_length() - 1
+            assert birth not in pivots
+            basis[birth] = column
+            if unit(value[birth]) < unit(ball):
+                h2.append((unit(value[birth]), unit(ball)))
+    for t in range(count):
+        if t not in pivots and t not in basis:
+            h2.append((unit(value[t]), INF))
+    return sorted(h0), sorted(h1), sorted(h2)
 
 
-def full_complex(kind: str, x: torch.Tensor, r: float = INF):
-    """Bars from all edges and triangles of radius below r, with float64 values."""
+def full_complex(kind: str, x: torch.Tensor, r: float = INF, max_dim: int = 1):
+    """Bars below radius r by full simplex reduction, with float64 values."""
     x = x.double().cpu().numpy()
     n = len(x)
     square = np.zeros((n, n))
@@ -119,10 +175,10 @@ def full_complex(kind: str, x: torch.Tensor, r: float = INF):
         triangles, value = triangles[keep], value[keep]
     order = np.argsort(value, kind="stable")
     return _reduced(kind, n, list(zip(i.tolist(), j.tolist())), square[i, j],
-                    triangles[order], value[order])
+                    triangles[order], value[order], max_dim, r)
 
 
-def exact_complex(kind: str, x, r: float = INF):
+def exact_complex(kind: str, x, r: float = INF, max_dim: int = 1):
     """The same with rational numbers."""
     x = [[Fraction(float(v)) for v in p] for p in np.asarray(x, np.float32)]
     n = len(x)
@@ -141,7 +197,7 @@ def exact_complex(kind: str, x, r: float = INF):
     triangles.sort()
     return _reduced(kind, n, [e for _, e in edges], [v for v, _ in edges],
                     np.array([t for _, t in triangles], dtype=int).reshape(-1, 3),
-                    [v for v, _ in triangles])
+                    [v for v, _ in triangles], max_dim, r)
 
 
 def bars(diagrams):

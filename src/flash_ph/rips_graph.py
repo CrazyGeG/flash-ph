@@ -130,12 +130,13 @@ def build(
 
     start = (tiles.size.cumsum(0) - tiles.size).int()
     vertex, rank, slot, near, near_rank, earlier = (i.new_empty(2 * E) for _ in range(6))
-    kernels.neighbours[(len(start),)](
-        tiles.i, tiles.j, tiles.bits, start, offset, ptr, order, vertex, rank, slot)
+    if len(start):
+        kernels.neighbours[(len(start),)](
+            tiles.i, tiles.j, tiles.bits, start, offset, ptr, order, vertex, rank, slot)
     table = torch.full((blocks ** 2 if blocks <= _TABLE_BLOCKS else 0,), -1,
                        dtype=torch.int32, device=device)
     sides = torch.empty(64 * len(start) if len(table) else 0, dtype=torch.int64, device=device)
-    if len(table):
+    if len(sides):
         kernels.lookup_tables[(len(start),)](
             tiles.i, tiles.j, tiles.bits, offset, ptr, table, sides, blocks)
     if widest <= _ROWS[-1]:

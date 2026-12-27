@@ -4,8 +4,11 @@ The value of a simplex is the radius of its minimum enclosing ball. Edges with
 a point inside their ball and obtuse triangles are removed by a discrete gradient
 (Bjerkevik, Giunti, Schenfisch and Scolamiero 2026). A triangle is also dropped
 if three triangles of smaller value through a fourth point have the same boundary.
-CUDA applies these tests to all simplices. The small boundary matrix that remains
-is reduced on the CPU by the reducer shared with Rips H1.
+The small boundary matrix that remains is reduced like that of Rips H1.
+
+``cech_graph.py`` applies these tests in the neighbour lists of a graph. If that would
+need too many edges, small clouds use the dense matrices of this module, and larger ones
+the search from coordinates in ``cech_stream.py``.
 
 Internally all values are squared ball diameters in float64.
 """
@@ -25,7 +28,7 @@ from flash_ph.rips import _as_points
 # which is always exact and only costs time.
 _MARGIN = 1e-10
 
-# Larger clouds avoid the distance matrix. A finite radius makes that cheap.
+# Without a graph, larger clouds avoid the distance matrix. A finite radius makes that cheap.
 _DENSE_POINTS = 5000
 _DENSE_POINTS_WITH_RADIUS = 2000
 
@@ -204,16 +207,17 @@ def cech_persistence(
 
     Notes
     -----
-    Above 2,000 points with a radius or 5,000 without, pairs are searched from
-    coordinates without n x n storage, see ``cech_stream``. Smaller clouds, and up
-    to 16,000 points if most pairs stay relevant, use dense matrices of about 20
-    bytes per ordered pair, more while sorting. Both give the same diagrams. The
-    search is slow for large unbounded clouds of high intrinsic dimension.
+    The search uses neighbour lists of a graph with up to 2**25 edges, which take
+    about 140 bytes each. Without a radius, or with a large one, the shortest pairs
+    usually suffice. If they do not, up to 2,000 points with a radius or 5,000 without,
+    and up to 16,000 if most pairs stay relevant, are searched in dense matrices of
+    about 20 bytes per ordered pair, more while sorting, and other clouds from
+    coordinates. All searches give the same diagrams. The last one is slow for unbounded
+    clouds of high intrinsic dimension, and raises ``OverflowError`` for more than
+    16,000 distinct points if lengths are below about 1e-24 of the extent or radius.
 
     Squared lengths are float64 sums. Simplices whose exact values differ by less
-    than their rounding error count as tied, also at the cutoff. Lengths below about
-    1e-24 of the extent or radius are resolved up to 16,000 distinct points, above
-    that they raise ``OverflowError``.
+    than their rounding error count as tied, also at the cutoff.
     """
     if not max_radius >= 0:
         raise ValueError(f"max_radius must be non-negative, got {max_radius}")
@@ -233,14 +237,14 @@ def cech_persistence(
             return [h0] + [h0[:0].clone()] * max_dim
 
         if max_dim == 0:
-            from flash_ph.cech_stream import _squared
-            from flash_ph.edges import near_tiles, spatial_order, tile_pairs, uses_boxes
+            from flash_ph.edges import (
+                near_tiles, pair_squares, spatial_order, tile_pairs, uses_boxes)
 
             if uses_boxes(n):
                 points = points[spatial_order(points)]
             # The marked pairs contain all edges. The same sums as for H1 decide.
             i, j = tile_pairs(near_tiles(points, 2 * max_radius)[0])
-            value = _squared(points, i, j)
+            value = pair_squares(points, i, j, cutoff)
             keep = value < cutoff
             value, order = value[keep].sort(stable=True)
             forest = spanning_forest(i[keep][order], j[keep][order], n)
@@ -253,6 +257,14 @@ def cech_persistence(
         h0[:repeats, 1] = 0
         if n < 2:
             return [h0, h0[:0].clone()]
+        from flash_ph.cech_graph import graph_diagrams
+
+        found = graph_diagrams(points, cutoff)
+        if found:
+            merges, h1 = found[0], _radii(found[1])
+            h0[repeats:repeats + len(merges), 1] = _radii(merges)
+            return [h0, _sort_diagram(h1[h1[:, 1] > h1[:, 0]])]
+
         # Constant coordinates do not matter, but could spoil the scaling.
         points = points[:, points.amax(0) > points.amin(0)]
 

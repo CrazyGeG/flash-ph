@@ -353,39 +353,98 @@ filtration value $v$. It keeps only edges and triangles that can matter.
    $v(pqr)$ for some point $c$, the three boundaries add up to that of $pqr$.
    Strict inequality makes the removals well founded, in any order. Every point
    inside the ball of an acute triangle is such a $c$.
-4. **Pairs without triangles.** A non-obtuse triangle with longest edge $pq$ has
-   its circumcentre within $|pq|/\sqrt{12}$ of the midpoint of $pq$. If one point
-   is inside all balls through $p$ and $q$ centred there, $pq$ needs no scan.
+4. **Edges without triangles.** Let $o$ be the middle of $pq$ and $\ell = |pq|$. An
+   acute triangle with longest edge $pq$ has $\ell^2 < v \le \frac43 \ell^2$. The centre
+   of its ball is $o + h$ with $h \perp pq$ and $4|h|^2 = v - \ell^2$. For a point $s$
+   inside the ball of $pq$, let $\delta = \frac14 \ell^2 - |s - o|^2$, and let $z$ be the
+   part of $s - o$ orthogonal to $pq$. The ball of the triangle contains $s$ if
+   $\delta + 2 h \cdot z > 0$, so certainly if $\delta^2 > (v - \ell^2)\,|z|^2$. By rule
+   3 the triangle is redundant then. With the largest $v$ that is possible, $\frac43
+   \ell^2$ or the cutoff, one point $s$ shows this for all triangles with longest edge
+   $pq$.
 
-Triton kernels test all pairs, all third points and all $c$ in float32, and drop
-a simplex only beyond the rounding error. If edges below the cutoff differ in length
-by more than about $10^{24}$, the matrix is rescaled for the short ones, so that their
-squares do not underflow. Float64 confirms every inner point. Keeping a redundant simplex does not
-change the diagram. On 1,000 points near the 19-sphere, 21.1 million empty acute
-triangles shrink to about 393,000 for 324,650 classes.
+A right triangle counts like an obtuse one here. The triangle that rule 1 pairs with $pq$
+comes first among those of the same value. Keeping a redundant simplex never changes the
+diagram, it only costs time.
 
-The boundary matrix of the remaining triangles is reduced as in Rips H1: forest
-edges are dropped, and one CPU thread pairs the other edges with triangles. The
-link rules and the early stop of Rips H1 do not apply, since they need the value
-of a triangle to be its longest edge.
+### Search in a graph
 
-The pair scan is $O(n^3)$ in the worst case but usually ends early for data of
-low intrinsic dimension. The matrices take $O(n^2)$ memory. Triangles can take more,
-up to $O(n^3)$ for many cocircular points, since rule 3 needs strictly smaller values.
+All pairs with $v$ below a limit $T$ become the edges of a graph, with the tiles, sorted
+neighbour lists and lookup tables of Rips (Stages 1 and 3) but with squared lengths in
+float64 (`cech_graph.py`). For an edge $pq$, the points that rules 1 to 4 look at are at
+most $\ell$ away from $p$ and $q$. They are common neighbours of $p$ and $q$ by earlier
+edges. Rule 3 also holds for some points further away, which are not tried.
 
-### Search without a distance matrix
+1. **Near neighbours.** One program per point $p$ takes 32 of its edges $pq$ at a time
+   and tests the 32 nearest neighbours $s$ of $p$ from coordinates. With
+   $x = (s - p) \cdot (q - p)$, rule 4 needs only $x$, $|s - p|^2$ and $\ell^2$. This
+   settles most edges in low dimension: 85% for 100,000 uniform points in space.
+2. **Common neighbours.** Every other edge gets a program whose lanes hold the list of
+   one end. The point closest to $o$ replaces the edge by rule 1. Rule 4 is applied to
+   each triangle with its own $v$. The three points closest to $o$ are tried as $c$ in
+   rule 3 for all triangles at once. Then every triangle $pqr$ that is left takes one
+   step: the distances from $r$ to all lanes show whether any of them is such a $c$.
+3. **Small matrix.** As in Rips H1, edges in the boundaries of the needed triangles are
+   replaced until only births and forest edges are left, and the same code pairs them.
 
-Larger clouds apply the same rules to coordinates and store only pairs that
-survive rule 4, plus the needed triangles (`cech_stream.py`).
+For 29,339 conformations of a ring of 11 atoms with 2.5 million edges, 1.1 million of
+47 million triangles remain, and H0 and H1 take 0.08 s on an A40. The search needs about
+140 bytes per edge.
+
+**Stopping early.** The rule of Rips H1 holds with critical edges in place of open ones:
+if no class is left at $T$, and every later critical edge joins two components, the H1
+diagram is complete. Every other later edge enters together with an obtuse triangle that
+replaces it by earlier ones, so no class starts, and none is left to end.
+
+The first graph has about 24 edges per point. For the pairs after it, 32 near neighbours
+of either end and 32 random points usually include one inside the ball. Balls around
+blocks of 32 points decide this for many pairs at once. Exact scans, the longest pairs
+first, then find the last critical edges, and $T$ is set a little behind them.
+
+**Outliers.** A few points far away often start and end a class very late. A graph up to
+there would have nearly all pairs. But a triangle with $v \ge T$ has $\ell^2 \ge \frac34 T$,
+and near neighbours settle most of such pairs by rule 4. If few are left, the
+triangles on them are searched among all points (`cech_late.py`). A program per pair
+applies the same rules and only reads blocks of 128 points whose balls meet the region
+in question. The boundaries of these triangles are brought down to edges of the graph
+and later critical edges, and all triangles are paired again. For 100,000 normally
+distributed points in space without a cutoff, the graph has 0.3% of all pairs, and the
+whole computation takes 0.3 s. If too many pairs are left, a larger graph follows. As
+for Rips, a sample of 512 points then tells how long a class may live.
+
+**Rounding.** Let $u = 2^{-24}$. The tests in lists use float32 squares, each rounded once,
+and divide by $\ell^2$. This gives $\delta / \ell^2$ and $|z|^2 / \ell^2$ within $9u$,
+and rule 4 allows for $10^{-6}$ in both. With $d$ coordinates, sums of rounded
+squares have a relative error of at most $(d + 3)\,u$ each, and the tests allow for
+$\eta = (8d + 32)\,u$. For whole blocks of points $q$, rule 4 is a condition on the
+angle between $s - p$ and $q - p$, whose sine may be off by $\sqrt\eta$ if it is
+small. Coordinates above $2^{55}$ times the cutoff could overflow, and squares below
+$2^{-80}$ of its square lose digits. The search beyond the graph leaves both to larger
+graphs. Ball values, comparisons between simplices, and inner points that
+float32 cannot decide use float64 squares of the original coordinates, as in Rips. A
+point counts as inside a ball if it is so by a relative margin of $10^{-10}$. Edges whose
+squares differ by a factor of $2^{90}$ or more are searched with separate scales.
+
+### Other searches
+
+Two older searches apply the same rules without a graph. They take over if it would
+have more than $2^{25}$ edges and too many pairs beyond it are left open, or if an edge
+has more than 16,384 closer neighbours at both ends.
+
+Up to 2,000 points with a radius or 5,000 without, dense matrices hold all squared
+distances (`cech.py`). Triton kernels test all pairs, all third points and all $c$. The
+pair scan is $O(n^3)$ in the worst case, and the matrices take $O(n^2)$ memory. If edges
+below the cutoff differ in length by more than about $10^{24}$, the matrix is rescaled
+for the short ones, so that their squares do not underflow.
+
+Larger clouds are searched from coordinates (`cech_stream.py`):
 
 1. **Order.** Median splits along principal directions put nearby points into
    blocks of 64, each with an enclosing ball. Every point also gets a table of its
    256 nearest points, itself included, up to rounding, and a radius within which
    that table is surely complete.
-2. **Pairs.** Only block pairs within reach of `max_radius` are enumerated. For a
-   point $p$ and a neighbour $s$, the inner product $(s-p) \cdot (q-p)$ decides rule
-   4 for all $q$ of a block at once. Pairs ruled out by one of the 32 nearest
-   neighbours of $p$ are never stored.
+2. **Pairs.** Only block pairs within reach of `max_radius` are enumerated. Pairs that
+   rule 4 settles with one of the 32 nearest neighbours of $p$ are never stored.
 3. **Scans.** Inner points of $pq$ and third vertices of triangles with longest edge
    $pq$ lie within $\frac{\sqrt 3}{2}|pq|$ of its midpoint. The scan reads the
    neighbour table if it is complete up to $|pq|$, otherwise the blocks that meet
@@ -394,19 +453,15 @@ survive rule 4, plus the needed triangles (`cech_stream.py`).
 4. **Gradient.** Inner points of the edges on replacement paths are found on demand.
    The choice depends only on the edge.
 
-Float32 sums from coordinates have a relative error of about $d \cdot 2^{-24}$, so the
-margins grow with $d$. For triangles the bounds on $v$ are directed: the error of
-$a + b - c$ is relative to the longest side and can exceed a very short one. If
-float32 cannot tell whether an edge has an inner point, or float64 does not confirm
-the point it found, a float64 scan decides.
-Dropping obtuse triangles relies on that decision.
+For triangles the bounds on $v$ are directed: the error of $a + b - c$ is relative to the
+longest side and can exceed a very short one.
 
 If more than 10% of all pairs survive step 2, as in unbounded clouds of high
 intrinsic dimension, clouds of up to 16,000 points use the matrix instead. So do
 clouds whose shortest lengths or radius are below about $10^{-24}$ of the extent. Larger
 ones raise an error in that case.
 
-Both searches first merge repeated points, which only add zero H0 bars. Squared
+All searches first merge repeated points, which only add zero H0 bars. Squared
 lengths are float64 sums, so values that agree within their rounding error count as
 tied, also at the cutoff.
 

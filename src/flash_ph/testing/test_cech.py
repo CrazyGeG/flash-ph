@@ -59,6 +59,13 @@ def _check(got, expected):
 cuda = pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA required")
 
 
+@pytest.fixture(params=["graph", "matrix"], autouse=True)
+def path(request, monkeypatch):
+    if request.param == "matrix":
+        monkeypatch.setattr("flash_ph.cech_graph._MAX_EDGES", 0)
+    return request.param
+
+
 @cuda
 @pytest.mark.parametrize("kind", ["uniform", "grid", "sphere", "clusters", "repeated"])
 @pytest.mark.parametrize("cutoff", [math.inf, 0.45])

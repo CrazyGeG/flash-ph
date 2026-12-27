@@ -76,12 +76,12 @@ homology of the union of balls. Values are radii: an edge enters at half its
 length, whereas `rips_persistence` uses the full length. The ambient dimension
 hardly matters, but time grows with the intrinsic dimension.
 
-Small clouds use dense distance matrices. Above 2,000 points with a radius, or
-5,000 without, the search works from coordinates and stores only the few pairs
-and triangles that can matter. Set `max_radius` for large clouds. On an A40,
-100,000 points near a surface in 50 dimensions take 1.4 s and 2.3 GB at a radius
-where each point has about 900 neighbours. Unbounded clouds of high intrinsic
-dimension still use matrices up to 16,000 points and get slow beyond that.
+The search uses the neighbour lists of a graph, as for Rips. Without `max_radius`, a
+graph with a small part of all pairs is usually enough to find every H1 bar, and the few
+later pairs that matter are searched separately. On an A40, 100,000 points near a
+sphere in space take 0.26 s without a radius, and 29,339 conformations of a ring of
+11 atoms (33 coordinates, 2.5 million edges) take 0.08 s. The slowest inputs are large
+unbounded clouds of high intrinsic dimension.
 
 ### Simplex pairs
 

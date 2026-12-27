@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import triton
 import triton.language as tl
+from triton.language.extra.cuda.libdevice import popc
 
 
 @triton.jit
@@ -126,6 +127,24 @@ def pair_lengths(X, I, J, OUT, CUTOFF, count, d, BLOCK: tl.constexpr):
         total += delta * delta
     length = tl.sqrt(total)
     tl.store(OUT + index, tl.where(length < tl.load(CUTOFF), length.to(tl.float32), -1.0), on)
+
+
+@triton.jit
+def pair_squares(X, I, J, OUT, CUTOFF, count, d, BLOCK: tl.constexpr):
+    """Squared lengths of listed pairs in float64, infinite from the cutoff on.
+
+    The sums are those of ``pair_lengths``, with the same options.
+    """
+    index = tl.program_id(0) * BLOCK + tl.arange(0, BLOCK)
+    on = index < count
+    i = tl.load(I + index, on, 0).to(tl.int64) * d
+    j = tl.load(J + index, on, 0).to(tl.int64) * d
+    total = tl.zeros([BLOCK], tl.float64)
+    for k in range(d):
+        delta = (tl.load(X + i + k, on, 0.0).to(tl.float64)
+                 - tl.load(X + j + k, on, 0.0).to(tl.float64))
+        total += delta * delta
+    tl.store(OUT + index, tl.where(total < tl.load(CUTOFF), total, float("inf")), on)
 
 
 @triton.jit
@@ -292,6 +311,30 @@ def lower_bound(KEY, lo, hi, value, steps):
         lo = tl.where((lo < hi) & less, mid + 1, lo)
         hi = tl.where(less, hi, mid)
     return lo
+
+
+@triton.jit
+def locate(TABLE, SIDES, PTR, NBR, blocks, steps, y, x, valid, LOOKUP: tl.constexpr):
+    """Position of x in the neighbour list of y by vertex, and whether it is there.
+
+    The mask of the neighbours of y among 32 points gives the position, see
+    ``lookup_tables``. Without LOOKUP, a binary search finds it.
+    """
+    if LOOKUP:
+        side = tl.load(TABLE + (y >> 5).to(tl.int64) * blocks + (x >> 5), valid, -1)
+        hit = side >= 0
+        entry = tl.load(SIDES + 32 * side.to(tl.int64) + (y & 31), hit, 0)
+        mask = entry.to(tl.int32)
+        bit = 1 << (x & 31)
+        hit = (mask & bit) != 0
+        at = (entry >> 32).to(tl.int32) + popc(mask & (bit - 1))
+    else:
+        stop = tl.load(PTR + y + 1)
+        at = lower_bound(NBR, tl.where(valid, tl.load(PTR + y), 0),
+                         tl.where(valid, stop, 0), x, steps)
+        hit = valid & (at < stop)
+        hit = hit & (tl.load(NBR + at, hit, -1) == x)
+    return at, hit
 
 
 @triton.jit

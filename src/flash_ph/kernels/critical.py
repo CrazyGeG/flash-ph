@@ -7,9 +7,8 @@ from __future__ import annotations
 
 import triton
 import triton.language as tl
-from triton.language.extra.cuda.libdevice import popc
 
-from flash_ph.kernels.tiles import lower_bound
+from flash_ph.kernels.tiles import locate, lower_bound
 
 # The rank of a pair that is no edge.
 _NONE = tl.constexpr(2 ** 31 - 1)
@@ -19,25 +18,8 @@ _INFINITE = tl.constexpr(0x7F800000)
 
 @triton.jit
 def _rank(TABLE, SIDES, PTR, NBR, RANK, blocks, steps, y, x, valid, LOOKUP: tl.constexpr):
-    """Rank of the edge xy, or 2**31 - 1.
-
-    The mask of the neighbours of y among 32 points gives the position of x in the
-    list of y. Without LOOKUP, a binary search finds it.
-    """
-    if LOOKUP:
-        side = tl.load(TABLE + (y >> 5).to(tl.int64) * blocks + (x >> 5), valid, -1)
-        hit = side >= 0
-        entry = tl.load(SIDES + 32 * side.to(tl.int64) + (y & 31), hit, 0)
-        mask = entry.to(tl.int32)
-        bit = 1 << (x & 31)
-        hit = (mask & bit) != 0
-        at = (entry >> 32).to(tl.int32) + popc(mask & (bit - 1))
-    else:
-        stop = tl.load(PTR + y + 1)
-        at = lower_bound(NBR, tl.where(valid, tl.load(PTR + y), 0),
-                         tl.where(valid, stop, 0), x, steps)
-        hit = valid & (at < stop)
-        hit = hit & (tl.load(NBR + at, hit, -1) == x)
+    """Rank of the edge xy, or 2**31 - 1."""
+    at, hit = locate(TABLE, SIDES, PTR, NBR, blocks, steps, y, x, valid, LOOKUP)
     return tl.load(RANK + at, hit, _NONE)
 
 

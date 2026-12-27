@@ -9,7 +9,7 @@ import torch
 
 import flash_ph.cech as cech
 import flash_ph.cech_stream as stream
-from flash_ph import cech_persistence
+from flash_ph import cech_graph, cech_persistence
 
 pytestmark = pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA required")
 
@@ -54,6 +54,15 @@ def _bars(diagrams):
     return tuple(sorted(map(tuple, d.tolist())) for d in diagrams)
 
 
+def _choose(monkeypatch, path):
+    """Use only the search in a graph, in a matrix or in a stream of pairs."""
+    if path != "graph":
+        monkeypatch.setattr(cech_graph, "_MAX_EDGES", 0)
+    if path == "stream":
+        monkeypatch.setattr(cech, "_DENSE_POINTS", 1)
+        monkeypatch.setattr(cech, "_DENSE_POINTS_WITH_RADIUS", 1)
+
+
 def _far(count, step):
     return [(k * step, 0) for k in range(60, 60 + count)]
 
@@ -69,7 +78,9 @@ def _far(count, step):
     ([(0, 0), (14, 0), (7, 0), (5, 7), (7, 9)] + _far(1995, 2.0 ** 41) + [(2.0 ** 107, 0)],
      2.0 ** 30, 5),
 ])
-def test_small_cluster_in_a_huge_cloud(points, r, small):
+@pytest.mark.parametrize("path", ["graph", "matrix"])
+def test_small_cluster_in_a_huge_cloud(monkeypatch, points, r, small, path):
+    _choose(monkeypatch, path)
     x = np.array(points, np.float32)
     h0, h1 = _bars(cech_persistence(x, r))
     expected = _exact(x[:small], r)
@@ -78,24 +89,21 @@ def test_small_cluster_in_a_huge_cloud(points, r, small):
     assert h1 == expected[1]
 
 
-@pytest.mark.parametrize("path", ["dense", "stream"])
+@pytest.mark.parametrize("path", ["graph", "matrix", "stream"])
 @pytest.mark.parametrize("points", [
     TRIANGLE + [(23 / 16 * 2.0 ** 107, 0)],
     TRIANGLE + [(9, 0), (2.0 ** 107, 0)],
     SQUARE + [(2.0 ** 60, 0), (2.0 ** 60, 2.0 ** 59), (2.0 ** 120, 0)],
 ])
 def test_unbounded_scales(monkeypatch, path, points):
-    if path == "stream":
-        monkeypatch.setattr(cech, "_DENSE_POINTS", 1)
+    _choose(monkeypatch, path)
     assert _bars(cech_persistence(np.array(points, np.float32))) == _exact(points)
 
 
-@pytest.mark.parametrize("path", ["dense", "stream"])
+@pytest.mark.parametrize("path", ["graph", "matrix", "stream"])
 def test_random_scales(monkeypatch, path):
-    if path == "stream":
-        monkeypatch.setattr(cech, "_DENSE_POINTS", 1)
-        monkeypatch.setattr(cech, "_DENSE_POINTS_WITH_RADIUS", 1)
-        monkeypatch.setattr(stream, "_MAX_OPEN", 1)
+    _choose(monkeypatch, path)
+    monkeypatch.setattr(stream, "_MAX_OPEN", 1)
     rng = np.random.default_rng(0)
     for trial in range(40):
         d = int(rng.integers(1, 4))
@@ -126,8 +134,9 @@ def test_many_copies_of_few_points(copies, r):
     assert h1.tolist() == [[0.5, expected]]
 
 
-def test_constant_coordinates_do_not_spoil_the_scale(monkeypatch):
-    monkeypatch.setattr(cech, "_DENSE_POINTS", 1)
+@pytest.mark.parametrize("path", ["graph", "stream"])
+def test_constant_coordinates_do_not_spoil_the_scale(monkeypatch, path):
+    _choose(monkeypatch, path)
     x = torch.rand(300, 2, generator=torch.Generator().manual_seed(8)).cuda()
     padded = torch.cat((torch.full((300, 1), 1e30).cuda(), x * 2.0 ** -40), 1)
     for a, b in zip(cech_persistence(x), cech_persistence(padded)):
@@ -135,6 +144,7 @@ def test_constant_coordinates_do_not_spoil_the_scale(monkeypatch):
 
 
 def test_too_many_points_for_the_matrix(monkeypatch):
+    _choose(monkeypatch, "stream")
     monkeypatch.setattr(stream, "_MAX_DENSE", 2000)
     x = np.array(SQUARE + _far(2000, 2.0 ** 108), np.float32)
     with pytest.raises(OverflowError, match="radius is too small"):
@@ -143,7 +153,9 @@ def test_too_many_points_for_the_matrix(monkeypatch):
         cech_persistence(np.array(TRIANGLE + _far(2000, 2.0 ** 95), np.float32), 2.0 ** 90)
 
 
-def test_lowered_precision_of_the_caller():
+@pytest.mark.parametrize("path", ["graph", "stream"])
+def test_lowered_precision_of_the_caller(monkeypatch, path):
+    _choose(monkeypatch, path)
     x = torch.arange(2500, dtype=torch.float32)[:, None].cuda()
     precision = torch.get_float32_matmul_precision()
     try:

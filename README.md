@@ -105,8 +105,8 @@ Use `h1.as_dict()` for a Python lookup keyed by birth vertex tuples. A
 value of `None` means an essential birth. A missing key means the simplex
 is absent from that table. The conversion copies data to the CPU.
 
-Vertices use input order. Edges use the stable
-`(float32 length, low 32 bits of colex)` order. Triangles and
+Vertices use input order. Edges use
+`(float32 length, colex)` order. Triangles and
 tetrahedra use `(maximum edge rank, colex)`. Ties affect simplex identities.
 An apparent pair joins a simplex to its earliest cofacet when that simplex
 is the cofacet's latest facet. Equal endpoints alone do not imply this.
@@ -225,9 +225,9 @@ In high dimensions, pairwise distances concentrate around their mean, so `auto_t
 
 For persistence diagrams, the execution path depends on the device and dimension.
 
-- **Edge enumeration** processes the upper triangle of the distance grid in slabs. Two int32 buffers for tile counts and prefixes use at most 8 MiB plus 8 bytes together, excluding outputs and temporary storage used by PyTorch. Large grids recompute counts for each slab. Distance work remains quadratic in the number of points.
+- **Edge enumeration** works on tiles of 32 x 32 pairs of points. For more than about 8,000 points, bounding boxes of spatially sorted blocks rule out distant tiles first. One pass marks the edges, and prefix sums give their places in the output, so no distance is computed twice.
 - **H0** uses the Borůvka spanning forest with edge ranks as weights. Each round contracts all selected edges, including conflicting proposals for the same root. For diagrams, graphs of up to 524,288 edges use a union-find on the CPU instead, which avoids the device synchronizations and gives the same forest.
-- **Automatic CUDA diagrams** for H1 never list the triangles. The GPU searches the common neighbours of each edge and keeps the few triangles that can end a class, by a theorem of [Koyama et al.](https://arxiv.org/abs/2307.16333) It then writes their boundaries as sums of H1 births, and one CPU thread reduces the small matrix that remains. H1 + H2 requests collapse edges with a Triton kernel, then use giotto-ph. Graphs with a vertex degree above 2,048 use the serial giotto-ph collapse there. CPU diagrams use giotto-ph for both steps.
+- **Automatic CUDA diagrams** for H1 never list the triangles. The GPU searches the common neighbours of each edge and keeps the few triangles that can end a class, by a theorem of [Koyama et al.](https://arxiv.org/abs/2307.16333) It then writes their boundaries as sums of H1 births, and one CPU thread reduces the small matrix that remains. On dense graphs with up to 32,768 points it only lists the edges up to the length at which all H1 classes are dead, so a cutoff is rarely needed for speed. H1 + H2 requests collapse edges with a Triton kernel, then use giotto-ph. Graphs with a vertex degree above 2,048 use the serial giotto-ph collapse there. CPU diagrams use giotto-ph for both steps.
 - **giotto-ph runs on one thread.** With version 0.2.4 we saw runs on 8 or more threads occasionally lose intervals on a sparse 50,000-point input.
 - **Explicit CUDA diagrams** with `backend="gpu"`, simplex queries and matrix export use the original graph without collapse. The timings below predate the sparse GPU reduction path.
 
@@ -347,7 +347,8 @@ flash-ph builds on and complements several lines of work in computational persis
 | **flash-ph** | 2025 | GPU sparse edge enum + edge collapse + apparent pairs | **Triton** | **Thresholded sparse COO/CSR** |
 
 **What flash-ph contributes that no prior method does:**
-- GPU edge enumeration (Triton) that produces a pre-thresholded sparse COO — never materializes the full O(n²) distance matrix
+- GPU edge enumeration (Triton) that skips distant tiles, computes each distance once and derives all neighbour lists without a global sort of the adjacency
+- Exactly rounded lengths from float32 arithmetic on GPUs with slow float64
 - GPU Boruvka MST for H0 (parallel union-find)
 - Exact parallel edge collapse on the GPU (Triton), so giotto-ph only reduces the collapsed graph for H1 + H2
 

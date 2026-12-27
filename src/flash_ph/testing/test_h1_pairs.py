@@ -69,7 +69,7 @@ def test_cancel_pairs():
 def test_killing_triangles():
     # Edges 0 to 5, births 2, 3 and 5. Edge 1 is no birth and must be ignored.
     births = torch.tensor([2, 3, 5])
-    boundary = torch.tensor([t * 6 + e for t, e in [(0, 1), (0, 2), (0, 3), (1, 2), (1, 3)]])
+    boundary = torch.tensor([t << 32 | e for t, e in [(0, 1), (0, 2), (0, 3), (1, 2), (1, 3)]])
     # Triangle 0 ends the younger class 3. Triangle 1 has the same boundary.
     assert killing_triangles(births, boundary, 6, 2).tolist() == [-1, 0, -1]
     assert killing_triangles(births, boundary[:0], 6, 0).tolist() == [-1, -1, -1]

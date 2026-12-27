@@ -1,8 +1,8 @@
 """Public API for Vietoris-Rips persistent homology (H0 + H1 + H2).
 
-CUDA uses tiled edge enumeration and a Boruvka spanning forest. Pair
-queries and explicit GPU diagram requests use batched boundary reduction.
-Automatic diagrams collapse edges on CUDA before giotto-ph reduction.
+Automatic H0 and H1 diagrams on CUDA come from ``rips_h1.py``. Pair queries and
+explicit GPU diagram requests use batched boundary reduction. Automatic H1 + H2
+diagrams collapse edges on CUDA before giotto-ph reduction.
 """
 from __future__ import annotations
 
@@ -12,7 +12,9 @@ import numpy as np
 import torch
 from torch import Tensor
 
-from flash_ph.rips import RipsFiltration, _as_points, _validate_cutoff, rips_filtration
+from flash_ph.rips import (
+    RipsFiltration, _as_points, _validate_cutoff, rips_filtration, sorted_edges,
+)
 from flash_ph.boruvka import gpu_boruvka_mst, spanning_forest
 
 _VERTEX_PACK_BITS = 16
@@ -98,7 +100,7 @@ def _giotto_diagrams(
     # Every edge is already below the cutoff. Rounding the cutoff like the
     # lengths keeps those that round up past it.
     result = ripser_parallel(
-        dm, maxdim=max_dim, thresh=torch.tensor(max_edge_length).item(),
+        dm, maxdim=max_dim, thresh=torch.tensor(max_edge_length, dtype=torch.float32).item(),
         metric="precomputed", collapse_edges=collapse, n_threads=1,
     )
 
@@ -135,6 +137,14 @@ def _sort_diagram(diagram: Tensor) -> Tensor:
         return diagram
     by_death = diagram[diagram[:, 1].argsort(stable=True)]
     return by_death[by_death[:, 0].argsort(stable=True)]
+
+
+def _h0_diagram(merges: Tensor, n: int) -> Tensor:
+    """A finite bar for each length that joins components, ascending, and the rest."""
+    diagram = merges.new_zeros((n, 2))
+    diagram[:len(merges), 1] = merges
+    diagram[len(merges):, 1] = torch.inf
+    return diagram
 
 
 @torch.no_grad()
@@ -206,51 +216,24 @@ def rips_persistence(
             for _ in range(max_dim)
         ]
 
-    # Step 1: Build Rips filtration
-    filt = rips_filtration(points, max_edge_length)
+    if max_dim == 0:
+        edge_i, edge_j, dist = sorted_edges(points, max_edge_length)
+        return [_h0_diagram(dist[spanning_forest(edge_i, edge_j, n)], n)]
 
-    # Step 2: minimum spanning forest for H0. The automatic CUDA path finds it
-    # together with H1.
-    found = None
     if device.type == "cuda" and max_dim == 1 and backend == "auto":
         from flash_ph.rips_h1 import rips_h0_h1
 
         with torch.cuda.device(device):
-            found = rips_h0_h1(filt)
-    mst_idx = found[0] if found else spanning_forest(filt.edge_i, filt.edge_j, n)
+            found = rips_h0_h1(points, max_edge_length)
+        if found:
+            return [_h0_diagram(found[0], n), _sort_diagram(found[1])]
 
-    # Build H0 diagram
-    h0_parts = []
-
-    # Finite bars: (0, length) for each MST edge, sorted
-    if mst_idx.numel() > 0:
-        mst_deaths = filt.edge_dist[mst_idx].sort().values
-        finite_h0 = torch.stack([
-            torch.zeros_like(mst_deaths),
-            mst_deaths,
-        ], dim=1)
-        h0_parts.append(finite_h0)
-
-    # Infinite bars: one per surviving component
-    n_components = n - mst_idx.numel()
-    if n_components > 0:
-        inf_h0 = torch.zeros(
-            n_components, 2, dtype=torch.float32, device=device,
-        )
-        inf_h0[:, 1] = float('inf')
-        h0_parts.append(inf_h0)
-
-    h0 = torch.cat(h0_parts, dim=0) if h0_parts else torch.empty(
-        0, 2, dtype=torch.float32, device=device
-    )
-
-    if max_dim == 0:
-        return [h0]
+    filt = rips_filtration(points, max_edge_length)
+    mst_idx = spanning_forest(filt.edge_i, filt.edge_j, n)
+    h0 = _h0_diagram(filt.edge_dist[mst_idx], n)
 
     # Apply the same public ordering to all higher-dimensional backends.
-    if found:
-        diagrams = [found[1]]
-    elif device.type == "cuda" and backend == "gpu":
+    if device.type == "cuda" and backend == "gpu":
         from flash_ph.gpu_pairs import higher
 
         with torch.cuda.device(device):
@@ -274,8 +257,8 @@ def rips_persistence_pairs(
 
     CUDA uses implicit apparent pivots and batched sparse reduction.
     The CPU path streams tetrahedra for H2. Rows follow birth rank
-    within each dimension. Vertices have input row order. Edges use the filtration's stable (length,
-    low 32 bits of colex) sort. Triangles use (max edge rank, colex).
+    within each dimension. Vertices have input row order. Edges are sorted by
+    (length, colex), triangles by (max edge rank, colex).
     See SimplexPairs for the essential-birth convention.
     """
     filt = _pair_filtration(points, max_edge_length, max_dim)

@@ -157,7 +157,7 @@ def _ordered_link(device, n, earlier, later):
     i, j = torch.tensor(edges, device=device, dtype=torch.int32).T.contiguous()
     ranks = torch.arange(len(edges), device=device, dtype=torch.int32)
     length = ranks.float() + 1
-    csr = _build_vertex_csr(i, j, ranks, length, n + 2)
+    csr = _build_vertex_csr(i, j, n + 2)
     f = RipsFiltration(i, j, length, *csr, n + 2)
     ptr = torch.zeros(len(edges) + 1, dtype=torch.int64, device=device)
     ptr[e + 1:] = n

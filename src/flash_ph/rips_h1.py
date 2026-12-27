@@ -19,16 +19,16 @@ small matrix of births and critical triangles is reduced, on the CPU.
 from __future__ import annotations
 
 import math
-from typing import NamedTuple
 
 import torch
 import triton
 from torch import Tensor
 
-from flash_ph._h1_pairs import cancel_pairs, killing_triangles
+from flash_ph._h1_pairs import LOW, cancel_pairs, killing_triangles
 from flash_ph.boruvka import spanning_forest
 from flash_ph.kernels import critical as kernels
-from flash_ph.rips import RipsFiltration
+from flash_ph.rips_graph import Graph
+from flash_ph.rips_prefix import find_prefixes, first_limit, next_limit
 
 # Lanes of the link search. An edge needs one per earlier neighbour of an end.
 _WIDTHS = (32, 64, 128, 256, 512, 1024, 2048, 4096, 8192, 16384)
@@ -42,79 +42,10 @@ _BIT_GRAPHS = 128
 _BIT_BYTES = 1 << 30
 # Critical triangles expected at least.
 _CAPACITY = 1 << 16
-# Edges worth a trial with a shorter filtration.
-_STAGE = 2_000_000
+# Points in the sample that predicts when long classes die.
+_SAMPLE = 512
 # Boundary entries held at once.
 _MAX_ENTRIES = 1 << 27
-
-
-class _Near(NamedTuple):
-    """Neighbour lists in filtration order.
-
-    Edge e joins ``a[e]`` and ``b[e]``, where a has at most as many earlier
-    neighbours as b. They are the ``size[e]`` entries from ``start[e]`` of
-    ``vertex``, and ``rank`` holds the edges to them.
-    """
-    a: Tensor
-    b: Tensor
-    start: Tensor
-    size: Tensor
-    vertex: Tensor
-    rank: Tensor
-
-
-def _near_lists(filt: RipsFiltration) -> _Near:
-    ends = torch.stack((filt.edge_i, filt.edge_j), dim=1)
-    # Entries 2e and 2e + 1 are the two directions of edge e.
-    order = ends.flatten().argsort(stable=True)
-    place = torch.empty_like(order)
-    place[order] = torch.arange(len(order), device=order.device)
-    earlier = place.view(-1, 2) - filt.vert_adj_ptr[ends.long()]
-    swap = earlier[:, 1] < earlier[:, 0]
-    a = torch.where(swap, ends[:, 1], ends[:, 0])
-    return _Near(
-        a, torch.where(swap, ends[:, 0], ends[:, 1]),
-        filt.vert_adj_ptr[a.long()], earlier.amin(1).int(),
-        ends.flip(1).flatten()[order], (order >> 1).int(),
-    )
-
-
-def _search_steps(filt: RipsFiltration) -> int:
-    return int(filt.vert_adj_ptr.diff().max()).bit_length()
-
-
-def _last_open_edge(filt: RipsFiltration, near: _Near) -> int:
-    """Last edge with an empty link. No component or class starts later."""
-    end, size, block = filt.edge_i.numel(), 4096, 64
-    steps = _search_steps(filt)
-    while end:
-        begin = max(0, end - size)
-        closes = torch.empty(end - begin, dtype=torch.int8, device=near.a.device)
-        kernels.closes_triangle[(triton.cdiv(end - begin, block),)](
-            near.a, near.b, near.start, near.size, near.vertex,
-            filt.vert_adj_ptr, filt.vert_adj_idx, filt.vert_adj_rank,
-            closes, begin, end, steps, BLOCK=block, num_warps=2,
-        )
-        open_ = (closes == 0).nonzero()
-        if len(open_):
-            return begin + int(open_[-1])
-        end, size = begin, 16 * size
-    return -1
-
-
-def _stages(filt: RipsFiltration, near: _Near):
-    """Ends of prefixes to try before the whole filtration.
-
-    After the last open edge, H1 classes only die. Once a longer prefix has none
-    left, later edges cannot matter.
-    """
-    E = filt.edge_i.numel()
-    if E > _STAGE:
-        end = 2 * (_last_open_edge(filt, near) + 1)
-        while E - end > _STAGE:
-            yield end
-            end = max(8 * end, end + _STAGE)
-    yield E
 
 
 def _add_bits(bits: Tensor, graph: Tensor, i: Tensor, j: Tensor) -> None:
@@ -127,32 +58,33 @@ def _add_bits(bits: Tensor, graph: Tensor, i: Tensor, j: Tensor) -> None:
             bits.view(-1).index_add_(0, (g * n + row) * words + (column >> 5), bit)
 
 
-def _settle_connected(filt, near, faces, begin, end) -> Tensor:
+def _settle_connected(graph: Graph, faces: Tensor, begin: int, end: int) -> bool:
     """Fill ``faces`` for wide links that are provably connected.
 
     Links of dense graphs have many vertices, but almost all are connected.
     Bit operations on whole adjacency rows of two graphs, one with a little
     fewer and one with a little more edges, prove this for most edges. A second
     pass repeats it for the others with exact rows, which are longer to read.
-    Returns the edges from ``begin`` to ``end`` that need a search.
+    Edges from ``begin`` to ``end`` that need a search get -2. Returns whether
+    there are others.
     """
-    n, device = filt.n, faces.device
+    n, device = graph.n, faces.device
     words = (n + 31) // 32
-    edges = torch.arange(begin, end, dtype=torch.int32, device=device)
+    faces[begin:end] = -2
     first = max(begin, _BIT_FIRST * n)
     if n > _BIT_POINTS or end - first < _BIT_EDGES:
-        return edges
+        return False
     graphs = math.ceil(math.log(end / first) / math.log(_BIT_RATIO))
     # Compare all bit matrices with all neighbour lists.
     if graphs * n * words > 2 * end * end / n:
-        return edges
+        return False
     cached = torch.cuda.memory_reserved(device) - torch.cuda.memory_allocated(device)
     if 8 * n * n + 2 * _BIT_BYTES > torch.cuda.mem_get_info(device)[0] + cached:
-        return edges
+        return False
 
     ratio = (end / first) ** (1 / graphs)
     bounds = [round(first * ratio ** g) for g in range(graphs)] + [end]
-    i, j = filt.edge_i[:end].long(), filt.edge_j[:end].long()
+    i, j = graph.edge[:end, 0].long(), graph.edge[:end, 1].long()
     ranks = torch.full((n * n,), torch.iinfo(torch.int32).max,
                        dtype=torch.int32, device=device)
     rank = torch.arange(end, dtype=torch.int32, device=device)
@@ -166,14 +98,14 @@ def _settle_connected(filt, near, faces, begin, end) -> Tensor:
         limits = bounds[g:g + held + 1]
         part = slice(limits[0], limits[-1])
         # Graph k has all edges below limits[k].
-        graph = torch.searchsorted(
+        index = torch.searchsorted(
             torch.tensor(limits, dtype=torch.int32, device=device), rank[part], right=True)
         bits = torch.zeros((len(limits), n, words), dtype=torch.int32, device=device)
         bits[0] = base[0]
-        _add_bits(bits, graph, i[part], j[part])
+        _add_bits(bits, index, i[part], j[part])
         torch.cumsum(bits, 0, dtype=torch.int32, out=bits)
         kernels.connected_links[(part.stop - part.start,)](
-            rank[part], near.a, near.b, (graph - 1).int(), bits, ranks, faces,
+            rank[part], graph.edge, (index - 1).int(), bits, ranks, faces,
             n, words, max(1, round(math.log(3) / math.log(ratio))),
             WORDS=lanes, TRIES=40, EXACT=False, num_warps=max(1, lanes // 256),
         )
@@ -181,43 +113,50 @@ def _settle_connected(filt, near, faces, begin, end) -> Tensor:
     left = _unsettled(faces, first, end)
     if len(left):
         kernels.connected_links[(len(left),)](
-            left, near.a, near.b, torch.zeros_like(left), base, ranks, faces,
+            left, graph.edge, torch.zeros_like(left), base, ranks, faces,
             n, words, 0, WORDS=lanes, TRIES=200, EXACT=True,
             num_warps=min(8, max(1, lanes // 32)),
         )
-    return torch.cat((edges[:first - begin], _unsettled(faces, first, end)))
+    return True
 
 
 def _unsettled(faces: Tensor, begin: int, end: int) -> Tensor:
     return (faces[begin:end, 0] == -2).nonzero()[:, 0].int() + begin
 
 
-def _critical_triangles(filt, near, faces, begin, end) -> Tensor | None:
+def _critical_triangles(graph: Graph, faces: Tensor, begin: int, end: int) -> Tensor | None:
     """Search the links of edges ``begin`` to ``end``.
 
     Fills their rows of ``faces`` with the other two edges of their first
     triangle, or -1. Returns critical triangles as sorted rows of edges, last
     edge first, or None if a link is too wide.
     """
-    edges = _settle_connected(filt, near, faces, begin, end)
-    size, order = near.size[edges].sort()
-    edges = edges[order]
-    widths = torch.tensor(_WIDTHS, dtype=torch.int32, device=edges.device)
-    stops = torch.searchsorted(size, widths, right=True).tolist()
-    if stops[-1] < len(edges):
+    # Programs that run together then read the same neighbour lists.
+    todo, size = graph.order, graph.order_size
+    if begin or end < len(todo):
+        keep = (todo >= begin) & (todo < end)
+        todo, size = todo[keep], size[keep]
+    if _settle_connected(graph, faces, begin, end):
+        keep = faces[todo, 0] == -2
+        todo, size = todo[keep], size[keep]
+    widths = torch.tensor(_WIDTHS, dtype=torch.int32, device=todo.device)
+    kind, order = torch.searchsorted(widths, size).to(torch.uint8).sort(stable=True)
+    todo = todo[order]
+    kinds = torch.arange(len(_WIDTHS), dtype=torch.uint8, device=todo.device)
+    stops = torch.searchsorted(kind, kinds, right=True).tolist()
+    if stops[-1] < len(todo):
         return None
-    steps = _search_steps(filt)
-    capacity = max(_CAPACITY, len(edges) // 4)
+    steps = graph.degree.bit_length()
+    capacity = max(_CAPACITY, len(todo) // 4)
     while True:
-        count = torch.zeros(1, dtype=torch.int32, device=edges.device)
-        out = torch.empty((capacity, 3), dtype=torch.int32, device=edges.device)
+        count = torch.zeros(1, dtype=torch.int32, device=todo.device)
+        out = torch.empty((capacity, 3), dtype=torch.int32, device=todo.device)
         for width, start, stop in zip(_WIDTHS, [0] + stops, stops):
             if start < stop:
                 kernels.link_components[(stop - start,)](
-                    edges[start:stop], near.a, near.b, near.start, near.size,
-                    near.vertex, near.rank, filt.vert_adj_ptr, filt.vert_adj_idx,
-                    filt.vert_adj_rank, faces, count, out, capacity, steps,
-                    WIDTH=width, num_warps=min(32, max(1, width // 64)),
+                    todo[start:stop], graph.edge, graph.near, graph.near_rank,
+                    graph.ptr, graph.vertex, graph.rank, faces, count, out,
+                    capacity, steps, WIDTH=width, num_warps=min(32, max(1, width // 64)),
                 )
         found = int(count)
         if found <= capacity:
@@ -228,22 +167,23 @@ def _critical_triangles(filt, near, faces, begin, end) -> Tensor | None:
 
 
 def _flow(faces: Tensor, triangles: Tensor, row: int) -> Tensor | None:
-    """Births in the boundaries of triangles, as keys ``row * len(faces) + birth``.
+    """Births in the boundaries of triangles, as keys ``row << 32 | birth``.
 
     Returns None if several triangles need too many entries at once.
     """
-    Q, nothing = len(faces), len(faces) - 1
+    nothing = len(faces) - 1
     row = torch.arange(row, row + len(triangles), device=faces.device)
     edge = torch.cat((faces[triangles[:, 0].long()], triangles[:, 1:]), dim=1)
-    key = cancel_pairs((row[:, None] * Q + edge).flatten())
+    key = cancel_pairs((row[:, None] << 32 | edge).flatten())
     while len(key):
-        edge = key % Q
+        edge = key & LOW
         if (faces[edge, 0] == edge).all():
             break
         if len(key) > _MAX_ENTRIES // 8 and len(triangles) > 1:
             return None
+        # Several steps at once save sorts, which matters if there are few keys.
         after = edge
-        for _ in range(3):
+        for _ in range(min(6, max(3, 20 - len(key).bit_length()))):
             after = faces[after.long()].flatten(1)
         key = cancel_pairs(((key - edge)[:, None] + after)[after != nothing])
     return key
@@ -262,44 +202,79 @@ def _boundaries(faces: Tensor, triangles: Tensor, row: int) -> list[Tensor]:
     return done
 
 
+def _last_death(points: Tensor, cutoff: float) -> float:
+    """All H1 classes that a sample of the points shows are dead below this length.
+
+    A cycle through points of the sample that bounds there also bounds in the
+    whole cloud. So this is a bound for its class, and a good guess for others.
+    It is infinite if a class of the sample does not die, or without a sample.
+    """
+    if len(points) < 4 * _SAMPLE:
+        return math.inf
+    generator = torch.Generator(points.device).manual_seed(0)
+    some = torch.randperm(len(points), device=points.device, generator=generator)
+    found = rips_h0_h1(points[some[:_SAMPLE]], cutoff)
+    if not found or not len(found[1]):
+        return math.inf
+    last = found[1][:, 1].max()
+    return float(torch.nextafter(last, last.new_tensor(math.inf)))
+
+
 @torch.no_grad()
-def rips_h0_h1(filt: RipsFiltration) -> tuple[Tensor, Tensor] | None:
-    """Edges of the minimum spanning forest and the unsorted H1 diagram.
+def rips_h0_h1(points: Tensor, cutoff: float) -> tuple[Tensor, Tensor] | None:
+    """Lengths at which components merge, ascending, and the unsorted H1 diagram.
 
     Returns None if some edge has more than 16,384 earlier neighbours at both
     ends and bit rows do not settle its link.
     """
-    E, device = filt.edge_i.numel(), filt.edge_i.device
-    if not E:
-        return torch.empty(0, dtype=torch.long, device=device), filt.edge_dist.new_empty((0, 2))
-    near = _near_lists(filt)
-    # Births stand for themselves, and row E for a sum without terms.
-    faces = torch.empty((E + 1, 2), dtype=torch.int32, device=device)
-    triangles, boundary = [], []
+    n, device = points.shape[0], points.device
+    source = find_prefixes(points, cutoff)
+    if source is None:
+        return points.new_empty(0), points.new_empty((0, 2))
+    limit, late, late_length = first_limit(source, n)
+    late, late_length = late.to(device), late_length.to(points)
+    faces = late.new_empty((0, 2))
+    open_ = torch.empty(0, dtype=torch.long, device=device)
     begin = count = 0
-    for end in _stages(filt, near):
-        found = _critical_triangles(filt, near, faces, begin, end)
+    values, boundary = [], []
+    while True:
+        graph, end = source.below(limit)
+        # Births stand for themselves, and the last row for a sum without terms.
+        nothing = len(graph.length)
+        if len(faces) != nothing + 1:
+            known, faces = faces, late.new_empty((nothing + 1, 2))
+            faces[:begin] = known[:begin]
+        found = _critical_triangles(graph, faces, begin, end)
         if found is None:
             return None
-        if not begin:
-            open_ = (faces[:end, 0] < 0).nonzero()[:, 0]
-            joins = spanning_forest(filt.edge_i[open_], filt.edge_j[open_], filt.n)
-            forest = open_[joins]
-            starts = torch.ones_like(open_, dtype=torch.bool)
-            starts[joins] = False
-            births = open_[starts]
-            faces[E] = E
-            faces[open_] = E
-            faces[births, 0] = births.int()
+        open_ = torch.cat((open_, (faces[begin:end, 0] < 0).nonzero()[:, 0] + begin))
+        keep = late_length >= limit
+        late, late_length = late[keep], late_length[keep]
+        length = torch.cat((graph.length[open_], late_length))
+        ends = torch.cat((graph.edge[open_, :2], late))
+        joins = spanning_forest(*ends.T.contiguous(), n)
+        starts = torch.ones_like(length, dtype=torch.bool)
+        starts[joins] = False
+        births = open_[starts[:len(open_)]]
+        later = late_length[starts[len(open_):]]
+
+        faces[nothing] = nothing
+        faces[open_] = nothing
+        faces[births, 0] = births.int()
         boundary += _boundaries(faces, found, count)
-        triangles.append(found[:, 0])
+        values.append(graph.length[found[:, 0]])
         count += len(found)
-        killer = killing_triangles(births, torch.cat(boundary), E + 1, count)
+        killer = killing_triangles(births, torch.cat(boundary), nothing + 1, count)
         dies = killer >= 0
-        if dies.all():
+        birth = graph.length[births]
+        left = birth[~dies]
+        if limit == math.inf or not (len(left) or len(later)):
             break
+        # Classes that started long ago may live long. Others die soon.
+        long = len(left) and float(left.max()) < limit / 2
         begin = end
-    birth = filt.edge_dist[births]
+        limit = next_limit(source, limit, float(later[-1]) if len(later) else None,
+                           _last_death(points, cutoff) if long else 0.0)
     death = torch.full_like(birth, torch.inf)
-    death[dies] = filt.edge_dist[torch.cat(triangles)[killer[dies]].long()]
-    return forest, torch.stack((birth, death), dim=1)[birth < death]
+    death[dies] = torch.cat(values)[killer[dies]]
+    return length[joins], torch.stack((birth, death), dim=1)[birth < death]

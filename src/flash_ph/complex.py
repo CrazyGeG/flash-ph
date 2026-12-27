@@ -11,6 +11,20 @@ from flash_ph.decomposition import RipsDecomposition, rips_decomposition
 from flash_ph.rips import _validate_cutoff
 
 
+def _floor_float32(value: float) -> float:
+    """Largest float32 at or below a bound, preserving infinities and NaN.
+
+    For any stored endpoint e, both e <= value and e > value are unchanged
+    by rounding the bound down. This avoids widening the entire diagram.
+    """
+    value = float(value)
+    with np.errstate(over="ignore", under="ignore"):
+        bound = np.float32(value)
+        if float(bound) > value:
+            bound = np.nextafter(bound, np.float32(-np.inf))
+    return float(bound)
+
+
 class RipsComplex:
     """GUDHI-compatible Vietoris-Rips complex backed by flash_ph GPU pipeline.
 
@@ -132,6 +146,8 @@ class RipsComplex:
         list[int]
         """
         self._check_computed()
+        from_value = _floor_float32(from_value)
+        to_value = _floor_float32(to_value)
         result = []
         for dgm in self._diagrams:
             if dgm.numel() == 0:

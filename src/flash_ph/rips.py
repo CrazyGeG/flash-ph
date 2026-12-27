@@ -28,6 +28,9 @@ def _as_points(points) -> Tensor:
     """Convert and check coordinates at the precision used by the kernels."""
     from_numpy = isinstance(points, np.ndarray)
     if from_numpy:
+        # torch.from_numpy rejects reversed views, including singleton axes.
+        if any(stride < 0 for stride in points.strides):
+            points = points.copy()
         points = torch.from_numpy(points)
     if not isinstance(points, Tensor):
         raise TypeError("points must be a NumPy array or PyTorch tensor")

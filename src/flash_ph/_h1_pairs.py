@@ -1,180 +1,25 @@
-"""Pairing of H1 births with critical triangles, for Rips and Čech filtrations."""
+"""Pairing of H1 births with critical triangles, for Rips and Čech filtrations.
+
+Triangles are added in filtration order. Each one ends the youngest class that is left
+in its boundary. The graphics card first removes pairs that are visible in short rows
+and columns (``kernels/pairing.py``). The CPU reduces what is left. There, births are
+numbered from 1, and a birth whose class has ended is a sum of older ones.
+"""
 from __future__ import annotations
 
 import numpy as np
-import torch
 from numba import njit
+from numba.cpython.unsafe.numbers import leading_zeros
+import torch
 from torch import Tensor
+import triton
 
-_ONE = np.uint64(1)
+from flash_ph.kernels import pairing as kernels
+
 # The lower half of a key ``triangle << 32 | edge``.
 LOW = (1 << 32) - 1
-# Columns with more than one row per this many words are stored as words.
-_LONG = 4
-# Multiplying a single bit by this number moves its position to the top six bits.
-_MAGIC = 0x03F79D71B4CB0A89
-_POSITION = np.zeros(64, np.int64)
-for _i in range(64):
-    _POSITION[((1 << _i) * _MAGIC % 2 ** 64) >> 58] = _i
-_MAGIC = np.uint64(_MAGIC)
-
-
-@njit(cache=True, inline="always")
-def _lowest(word):
-    return _POSITION[((word & (~word + _ONE)) * _MAGIC) >> np.uint64(58)]
-
-
-@njit(cache=True, inline="always")
-def _flip(bits, mark, top, rows, begin, end):
-    for k in range(begin, end):
-        i = np.int64(rows[k])
-        bits[i >> 6] ^= _ONE << np.uint64(i & 63)
-        mark[i >> 12] |= _ONE << np.uint64((i >> 6) & 63)
-        top[i >> 18] |= _ONE << np.uint64((i >> 12) & 63)
-
-
-@njit(cache=True, inline="always")
-def _first(bits, mark, top, after):
-    """First set row. All rows below ``after`` are zero."""
-    for t in range(after >> 18, len(top)):
-        while top[t]:
-            m = (t << 6) | _lowest(top[t])
-            while mark[m]:
-                w = (m << 6) | _lowest(mark[m])
-                if bits[w]:
-                    return (w << 6) | _lowest(bits[w])
-                mark[m] &= mark[m] - _ONE
-            top[t] &= top[t] - _ONE
-    return -1
-
-
-@njit(cache=True)
-def _grown(array, used, needed):
-    """A larger copy with room for ``needed`` more entries."""
-    grown = np.empty(max(2 * len(array), used + needed), array.dtype)
-    grown[:used] = array[:used]
-    return grown
-
-
-@njit(cache=True)
-def reduce_columns(offsets, rows, n_rows):
-    """Reduce a sparse matrix over Z/2, from its last column to its first.
-
-    Column c holds the ascending rows ``rows[offsets[c]:offsets[c + 1]]``. Its
-    pivot is its first row, after adding later columns with the same pivot.
-    Returns the pivot of each column, or -1 for a column that vanishes.
-
-    The working column is a bit set. Two coarser levels mark words that may be
-    nonzero and are only cleaned while looking for the next pivot, so a flip
-    needs no branch. The pivot only moves forward, so rows before it stay zero.
-    Reduced columns are stored as rows, or as words of the bit set if they are
-    long. Words are added many at a time, but not marked.
-    """
-    count = len(offsets) - 1
-    bits = np.zeros((n_rows >> 6) + 1, np.uint64)
-    mark = np.zeros((n_rows >> 12) + 1, np.uint64)
-    top = np.zeros((n_rows >> 18) + 1, np.uint64)
-    pivots = np.full(count, -1, np.int64)
-    owner = np.full(n_rows, -1, np.int64)
-    form = np.zeros(count, np.int8)  # 0: as given, 1: in pool, 2: in words
-    start = np.zeros(count, np.int64)
-    stop = np.zeros(count, np.int64)
-    pool, used = np.empty(1 << 16, np.int32), 0
-    words, filled = np.empty(1 << 14, np.uint64), 0
-    for c in range(count - 1, -1, -1):
-        begin, end = np.int64(offsets[c]), np.int64(offsets[c + 1])
-        if begin == end:
-            continue
-        pivot = np.int64(rows[begin])
-        if owner[pivot] < 0:
-            owner[pivot] = c
-            pivots[c] = pivot
-            continue
-        _flip(bits, mark, top, rows, begin, end)
-        last = np.int64(rows[end - 1]) >> 6  # no word beyond it is in use
-        marked = True
-        while pivot >= 0 and owner[pivot] >= 0:
-            other = owner[pivot]
-            w = pivot >> 6
-            if form[other] == 2:
-                size = stop[other] - start[other]
-                for k in range(size):
-                    bits[w + k] ^= words[start[other] + k]
-                last = max(last, w + size - 1)
-                marked = False
-            elif form[other] == 1:
-                _flip(bits, mark, top, pool, start[other], stop[other])
-                last = max(last, np.int64(pool[stop[other] - 1]) >> 6)
-            else:
-                begin, end = np.int64(offsets[other]), np.int64(offsets[other + 1])
-                _flip(bits, mark, top, rows, begin, end)
-                last = max(last, np.int64(rows[end - 1]) >> 6)
-            if bits[w]:
-                pivot = (w << 6) | _lowest(bits[w])
-            elif marked:
-                pivot = _first(bits, mark, top, pivot)
-            else:
-                while w <= last and not bits[w]:
-                    w += 1
-                pivot = (w << 6) | _lowest(bits[w]) if w <= last else -1
-        if not marked:
-            mark[:] = 0
-            top[:] = 0
-        if pivot < 0:
-            continue
-
-        # Store the column and clear the bit set.
-        w0 = pivot >> 6
-        size = last - w0 + 1
-        length = 0
-        if marked:
-            for t in range(pivot >> 18, len(top)):
-                level, top[t] = top[t], np.uint64(0)
-                while level:
-                    m = (t << 6) | _lowest(level)
-                    level &= level - _ONE
-                    block, mark[m] = mark[m], np.uint64(0)
-                    while block:
-                        w = (m << 6) | _lowest(block)
-                        block &= block - _ONE
-                        word, bits[w] = bits[w], np.uint64(0)
-                        if used + length + 64 > len(pool):
-                            pool = _grown(pool, used + length, 64)
-                        while word:
-                            pool[used + length] = (w << 6) | _lowest(word)
-                            length += 1
-                            word &= word - _ONE
-        else:
-            for w in range(w0, last + 1):
-                word = bits[w]
-                if used + length + 64 > len(pool):
-                    pool = _grown(pool, used + length, 64)
-                while word:
-                    pool[used + length] = (w << 6) | _lowest(word)
-                    length += 1
-                    word &= word - _ONE
-                if length * _LONG > size:
-                    break
-        if length * _LONG > size:
-            if filled + size > len(words):
-                words = _grown(words, filled, size)
-            if marked:
-                words[filled:filled + size] = 0
-                for k in range(used, used + length):
-                    i = np.int64(pool[k])
-                    words[filled + (i >> 6) - w0] |= _ONE << np.uint64(i & 63)
-            else:
-                words[filled:filled + size] = bits[w0:last + 1]
-            start[c], stop[c], form[c] = filled, filled + size, 2
-            filled += size
-        else:
-            start[c], stop[c], form[c] = used, used + length, 1
-            used += length
-        if not marked:
-            bits[w0:last + 1] = 0
-        owner[pivot] = c
-        pivots[c] = pivot
-    return pivots
+_INT32_MAX = (1 << 31) - 1
+_BLOCK = 256
 
 
 def cancel_pairs(entries: Tensor) -> Tensor:
@@ -187,22 +32,357 @@ def cancel_pairs(entries: Tensor) -> Tensor:
     return entries[start[count % 2 == 1]]
 
 
+@njit(cache=True)
+def _packed(keys, n):
+    """Reduce with a full table of reduced rows as bits, for few births."""
+    pivots = np.full(n, -1, np.int64)
+    width = (n >> 6) + 1
+    basis = np.empty((n + 1, width), np.uint64)
+    bits = np.zeros(width, np.uint64)
+    i, left = 0, n
+    while i < len(keys) and left:
+        t = keys[i] >> 32
+        w = 0
+        while i < len(keys) and keys[i] >> 32 == t:
+            x = keys[i] & LOW
+            i += 1
+            w = max(w, x >> 6)
+            bits[x >> 6] ^= np.uint64(1) << np.uint64(x & 63)
+        while w >= 0:
+            word = bits[w]
+            if not word:
+                w -= 1
+                continue
+            p = (w << 6) + 63 - np.int64(leading_zeros(word))
+            if pivots[p - 1] < 0:
+                pivots[p - 1] = t
+                left -= 1
+                for j in range(w + 1):
+                    basis[p, j] = bits[j]
+                    bits[j] = 0
+                break
+            for j in range(w + 1):
+                bits[j] ^= basis[p, j]
+    return pivots
+
+
+@njit(cache=True)
+def _words(keys, n):
+    """Reduce rows of bits that are stored from their first to their last word."""
+    bits = np.zeros((n >> 6) + 1, np.uint64)
+    pivots = np.full(n, -1, np.int64)
+    owner = np.zeros(n + 1, np.int64)
+    # A dense row ends at the pivot word. A sparse one has pairs (index, word).
+    basis = [np.empty(0, np.uint64)]
+    i = 0
+    while i < len(keys):
+        t = keys[i] >> 32
+        hi, lo = 0, len(bits)
+        while i < len(keys) and keys[i] >> 32 == t:
+            v = keys[i] & LOW
+            i += 1
+            w = v >> 6
+            bits[w] ^= np.uint64(1) << np.uint64(v & 63)
+            hi, lo = max(hi, w), min(lo, w)
+        while hi >= lo:
+            word = bits[hi]
+            if not word:
+                hi -= 1
+                continue
+            p = (hi << 6) + 63 - np.int64(leading_zeros(word))
+            tag = owner[p]
+            if tag > 0:
+                row = basis[tag]
+                first = hi + 1 - len(row)
+                lo = min(lo, first)
+                for j in range(len(row)):
+                    bits[first + j] ^= row[j]
+            elif tag < 0:
+                row = basis[-tag]
+                lo = min(lo, np.int64(row[0]))
+                for j in range(0, len(row), 2):
+                    bits[np.int64(row[j])] ^= row[j + 1]
+            else:
+                pivots[p - 1] = t
+                width = hi + 1 - lo
+                count = np.count_nonzero(bits[lo:hi + 1])
+                if 2 * count >= width:
+                    owner[p] = len(basis)
+                    basis.append(bits[lo:hi + 1].copy())
+                else:
+                    owner[p] = -len(basis)
+                    row = np.empty(2 * count, np.uint64)
+                    j = 0
+                    for w in range(lo, hi + 1):
+                        if bits[w]:
+                            row[j], row[j + 1] = w, bits[w]
+                            j += 2
+                    basis.append(row)
+                bits[lo:hi + 1] = 0
+                break
+    return pivots
+
+
+@njit(cache=True, inline="always")
+def _cancel(terms, start, end, index):
+    """Cancel equal terms in place. ``index`` is -1 before and after."""
+    if end <= start + 1:
+        return end
+    stop = start
+    for k in range(start, end):
+        x = terms[k]
+        j = index[x]
+        if j < 0:
+            index[x] = stop
+            terms[stop] = x
+            stop += 1
+        else:
+            stop -= 1
+            y = terms[stop]
+            terms[j] = y
+            index[y] = j
+            index[x] = -1
+    for j in range(start, stop):
+        index[terms[j]] = -1
+    return stop
+
+
+@njit(cache=True)
+def _sparse(keys, n):
+    """Express ended births by older ones only when a triangle needs them.
+
+    Each simplified sum is stored again, like the paths of a union-find. Returns None
+    if a sum gets too long. Everything is in one function because Numba passes arrays
+    to helpers slowly.
+    """
+    # parent[x] is 0 for the empty sum, x for an active birth, or another positive
+    # birth for a singleton. A negative link points to a length and terms in pool.
+    parent = np.arange(n + 1, dtype=np.int32)
+    pivots = np.full(n, -1, np.int64)
+    pool = np.empty(min(_INT32_MAX, max(8192, 3 * len(keys))), np.int32)
+    used = 1
+    stack = np.empty((512, 4), np.int64)
+    terms = np.empty(8192, np.int32)
+    index = np.full(n + 1, -1, np.int32)
+
+    i = 0
+    while i < len(keys):
+        t = keys[i] >> 32
+        k = i
+        while i < len(keys) and keys[i] >> 32 == t:
+            i += 1
+
+        # Discard trailing zeros and equal pairs. An active largest term already
+        # gives the pivot. Save its tail as is and simplify it only if needed.
+        end = i
+        while end > k:
+            x = keys[end - 1] & LOW
+            if parent[x] == 0:
+                end -= 1
+            elif end >= k + 2 and keys[end - 1] == keys[end - 2]:
+                end -= 2
+            else:
+                break
+        if end == k:
+            continue
+        if parent[x] == x:
+            pivots[x - 1] = t
+            if end == k + 1:
+                parent[x] = 0
+            elif end == k + 2:
+                parent[x] = keys[k] & LOW
+            else:
+                if used + end - k > len(pool):
+                    return None
+                parent[x] = -used
+                pool[used] = end - k - 1
+                for h in range(end - k - 1):
+                    pool[used + 1 + h] = keys[k + h] & LOW
+                used += end - k
+            continue
+
+        # Evaluate the row depth first. The root reads keys, inner frames read pool.
+        # Each frame accumulates its answer in terms[start:stop].
+        depth = start = stop = 0
+        while True:
+            while k < end:
+                v = keys[k] & LOW if depth == 0 else np.int64(pool[k])
+                k += 1
+                link = parent[v]
+                if link == 0:
+                    continue
+                if link > 0:
+                    if link != v:
+                        # Compress a chain of singleton substitutions.
+                        x = link
+                        while parent[x] > 0 and parent[x] != x:
+                            x = parent[x]
+                        link = parent[x]
+                        parent[v] = 0 if link == 0 else x
+                        if link == 0:
+                            continue
+                        v = x
+                    if link > 0:
+                        terms[stop] = v
+                        stop += 1
+                        if stop == len(terms):
+                            return None
+                        continue
+
+                # Bypass the stack if the cached terms are all active or zero.
+                p = -np.int64(link)
+                if stop + pool[p] < len(terms):
+                    saved = stop
+                    for h in range(p + 1, p + 1 + pool[p]):
+                        u = pool[h]
+                        x = parent[u]
+                        if x != u and x != 0:
+                            break
+                        terms[stop] = u
+                        stop += x != 0
+                    else:
+                        if stop - saved <= 1:
+                            parent[v] = 0 if stop == saved else terms[saved]
+                        continue
+                    stop = saved
+
+                # Save the caller and descend into the expression for v.
+                if depth == len(stack):
+                    return None
+                stack[depth, 0] = start
+                stack[depth, 1] = k
+                stack[depth, 2] = end
+                stack[depth, 3] = v
+                depth += 1
+                k = p + 1
+                end = k + pool[p]
+                start = stop
+
+            stop = _cancel(terms, start, stop, index)
+            if depth == 0:
+                if stop == 0:
+                    break
+                # Extract the largest surviving birth from the triangle.
+                x = terms[0]
+                at = 0
+                for h in range(1, stop):
+                    if terms[h] > x:
+                        at, x = h, terms[h]
+                pivots[x - 1] = t
+                stop -= 1
+                terms[at] = terms[stop]
+            else:
+                x = stack[depth - 1, 3]
+
+            # Save the simplified expression, leaving the summands for the caller.
+            size = stop - start
+            if size <= 1:
+                parent[x] = terms[start] if size else 0
+            else:
+                ptr = -np.int64(parent[x])
+                if ptr <= 0 or size > pool[ptr]:
+                    if used + size + 1 > len(pool):
+                        return None
+                    ptr = used
+                    used += size + 1
+                    parent[x] = -ptr
+                pool[ptr] = size
+                for h in range(size):
+                    pool[ptr + 1 + h] = terms[start + h]
+            if depth == 0:
+                break
+            depth -= 1
+            start = stack[depth, 0]
+            k = stack[depth, 1]
+            end = stack[depth, 2]
+    return pivots
+
+
+def _reduce(keys, n, dense=False):
+    """Triangle that ends the class of each birth, or -1, from sorted keys."""
+    if not dense:
+        result = _sparse(keys, n)
+        if result is not None:
+            return result
+    # A full table takes at most 32 MiB.
+    return _packed(keys, n) if n <= 16_384 else _words(keys, n)
+
+
+def _remove_pairs(births: Tensor, boundary: Tensor, E: int, T: int, passes: int):
+    """Eliminate short rows and columns in turn.
+
+    Returns the keys that are left, sorted, the pairs found, the births that are left if
+    they got new numbers, and whether a chain was too long.
+    """
+    n, count, device = len(births), len(boundary), births.device
+    number = torch.zeros(E, dtype=torch.int32, device=device)
+    number[births] = torch.arange(1, n + 1, device=device, dtype=torch.int32)
+    keys = torch.empty(count, dtype=torch.int64, device=device)
+    pairs = torch.full((n,), -1, device=device, dtype=torch.int32)
+    overflow = torch.zeros(1, device=device, dtype=torch.int32)
+    stats = torch.empty((4, max(n, T)), device=device, dtype=torch.int32)
+    remove = torch.empty_like(stats[0])
+    link = torch.empty(max(n, T), device=device, dtype=torch.int64)
+
+    def clear():
+        stats[:2].fill_(_INT32_MAX)
+        stats[2:].zero_()
+
+    clear()
+    kernels.number_keys[(triton.cdiv(count, _BLOCK),)](
+        boundary, number, keys, *stats.unbind(), count, n, BLOCK=_BLOCK)
+    for step in range(passes):
+        columns, final = step % 2 == 1, step == passes - 1
+        length = n if columns else T
+        link.fill_(torch.iinfo(torch.int64).max)
+        kernels.short_vectors[(triton.cdiv(length, _BLOCK),)](
+            *stats.unbind(), remove, link, pairs, length, n, COLUMNS=columns, BLOCK=_BLOCK)
+        if not final:
+            clear()
+        kernels.replace_entries[(triton.cdiv(count, _BLOCK),)](
+            keys, remove, link, overflow, *stats.unbind(), count, n, COLUMNS=columns,
+            FINAL=final, BLOCK=_BLOCK)
+        if final or (step == 1 and count >= 500_000):
+            keys = keys[keys >= 0]
+            count = len(keys)
+            if not count:
+                break
+    # Fewer births need less CPU cache and a smaller transfer back.
+    left = None
+    if n >= 80_000:
+        left = (pairs < 0).nonzero()[:, 0]
+        number = torch.empty(n + 1, dtype=torch.int32, device=device)
+        number[left + 1] = torch.arange(1, len(left) + 1, dtype=torch.int32, device=device)
+        keys = (keys & ~LOW) | number[keys & LOW]
+    return keys.sort().values, pairs, left, bool(overflow)
+
+
 def killing_triangles(births: Tensor, boundary: Tensor, E: int, T: int) -> Tensor:
     """Triangle that ends the class of each birth, or -1.
 
     ``births`` are ascending edge ranks below E. ``boundary`` has a key
-    ``triangle << 32 | edge`` for each edge of each of the T triangles, which are
-    in filtration order. Edges other than births are paired in H0 and ignored.
-
-    Classes are paired by cohomology: a column per birth, a row per triangle.
+    ``triangle << 32 | edge`` for each edge of each of the T triangles, which are in
+    filtration order. Edges other than births are paired in H0 and ignored.
     """
-    B, device = len(births), births.device
-    column = torch.full((E,), -1, dtype=torch.long, device=device)
-    column[births] = torch.arange(B, device=device)
-    index = column[boundary & LOW]
-    keep = index >= 0
-    entries = (index[keep] << 32 | boundary[keep] >> 32).sort().values
-    offsets = torch.searchsorted(entries, torch.arange(B + 1, device=device) << 32)
-    pivots = reduce_columns(
-        offsets.cpu().numpy(), (entries & LOW).int().cpu().numpy(), max(T, 1))
-    return torch.from_numpy(pivots).to(device)
+    n, count, device = len(births), len(boundary), births.device
+    if not n or not count:
+        return torch.full((n,), -1, device=device, dtype=torch.long)
+    span = max(n, T)
+    # Small and dense problems, and those with few used numbers, go to the CPU at once.
+    if (births.is_cuda and (n > 8192 or count > 1 << 17) and count <= min(_INT32_MAX, 32 * span)
+            and span <= min(_INT32_MAX, 8 * count) and E <= 256 * count):
+        passes = 3 if count < 64_000 else 5 if count < 600_000 else 11
+        keys, pairs, left, overflow = _remove_pairs(
+            births.contiguous(), boundary.contiguous(), E, T, passes)
+        if not overflow:
+            rest = _reduce(keys.cpu().numpy(), n if left is None else len(left))
+            rest = torch.from_numpy(rest).to(device)
+            if left is None:
+                return torch.maximum(rest, pairs)
+            pairs = pairs.long()
+            pairs[left] = rest
+            return pairs
+    edge = boundary & LOW
+    at = torch.searchsorted(births, edge).clamp_max(n - 1)
+    keys = (boundary - edge | at + 1)[births[at] == edge].sort().values.cpu().numpy()
+    return torch.from_numpy(_reduce(keys, n, dense=len(keys) > 32 * span)).to(device)

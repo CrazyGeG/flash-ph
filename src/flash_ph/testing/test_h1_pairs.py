@@ -1,76 +1,166 @@
-"""Column reduction shared by Rips and Čech H1."""
+"""Pairing of births and triangles, shared by Rips and Čech H1."""
 import numpy as np
 import pytest
 import torch
 
-from flash_ph._h1_pairs import cancel_pairs, killing_triangles, reduce_columns
+from flash_ph import _h1_pairs
+from flash_ph._h1_pairs import cancel_pairs, killing_triangles
+
+DEVICES = ["cpu", pytest.param("cuda", marks=pytest.mark.skipif(
+    not torch.cuda.is_available(), reason="CUDA required"))]
 
 
-def _reference(columns):
-    """Plain set-based reduction, last column first."""
-    reduced, pivots = {}, []
-    for column in reversed(columns):
-        column = set(column)
-        while column and min(column) in reduced:
-            column ^= reduced[min(column)]
-        pivots.append(min(column) if column else -1)
+@pytest.fixture(params=DEVICES)
+def device(request):
+    return request.param
+
+
+def _reference(births, boundary):
+    """Plain cohomology reduction with sets: the last birth first, pivot = first triangle."""
+    columns = {int(b): set() for b in births}
+    for key in boundary:
+        row, edge = divmod(int(key), 1 << 32)
+        if edge in columns:
+            columns[edge] ^= {row}
+    owner, pivots = {}, []
+    for column in reversed(columns.values()):
+        while column and min(column) in owner:
+            column ^= owner[min(column)]
         if column:
-            reduced[min(column)] = column
+            owner[min(column)] = column
+        pivots.append(min(column) if column else -1)
     return pivots[::-1]
 
 
-def _matrix(columns):
-    offsets = np.r_[0, np.cumsum([len(c) for c in columns])].astype(np.int64)
-    return offsets, np.concatenate(columns).astype(np.int32)
+def _check(births, boundary, E, T, device, expected=None):
+    if expected is None:
+        expected = _reference(births, boundary)
+    births, boundary = (torch.as_tensor(np.asarray(v, np.int64), device=device)
+                        for v in (births, boundary))
+    found = killing_triangles(births, boundary, E, T)
+    assert found.dtype == torch.int64 and found.device == births.device
+    np.testing.assert_array_equal(found.cpu().numpy(), expected)
 
 
-# Row counts on both sides of each level of marks.
-@pytest.mark.parametrize("rows", [1, 63, 64, 65, 4096, 4097, 262_145, 600_000])
-def test_pivots_match_set_reduction(rows):
-    rng = np.random.default_rng(rows)
-    for count, near in ((1, rows), (40, 5), (300, rows), (300, 70)):
-        # Small ranges of rows force collisions and long chains of additions.
-        near = min(near, rows)
-        columns = []
-        for _ in range(count):
-            size = rng.integers(0, min(near, 12) + 1)
-            low = rng.integers(0, rows - near + 1)
-            columns.append(np.sort(low + rng.choice(near, size, replace=False)))
-        assert reduce_columns(*_matrix(columns), rows).tolist() == _reference(columns)
+def _check_matrix(cells, rng, device, others=0):
+    """Rows are triangles and columns births, among edges that are no births."""
+    T, B = cells.shape
+    E = B + others
+    births = np.sort(rng.choice(E, B, replace=False))
+    values = rng.random((T, E)) < .1
+    values[:, births] = cells
+    row, edge = np.nonzero(values)
+    # The order of the keys must not matter.
+    _check(births, rng.permutation(row << 32 | edge), E, T, device)
 
 
-@pytest.mark.parametrize("rows,length", [(4000, 1500), (4000, 20), (200_000, 1500),
-                                         (200_000, 200)])
-def test_long_columns(rows, length):
-    """Reduced columns are stored as rows or as words, and outgrow both pools."""
-    rng = np.random.default_rng(length)
-    # Every column starts with row 0, so all but the last are reduced and stored.
-    columns = [np.r_[0, 1 + np.sort(rng.choice(rows, size, replace=False))]
-               for size in rng.integers(length // 2, length, 120)]
-    # Later duplicates vanish, also in the middle of long columns.
-    columns += columns[10:30]
-    assert reduce_columns(*_matrix(columns), rows + 1).tolist() == _reference(columns)
+def test_examples(device):
+    for births, boundary, E, T, expected in [
+        ([], [], 0, 0, []), ([], [0, 1], 3, 1, []), ([0, 4], [], 5, 0, [-1, -1]),
+        ([0, 4], [1, 2, 3], 5, 2, [-1, -1]),
+        # Triangle 0 ends the younger class 3. Triangle 1 has the same boundary.
+        ([2, 3, 5], [1, 2, 3, 1 << 32 | 2, 1 << 32 | 3], 6, 2, [-1, 0, -1]),
+        # Repeated keys cancel.
+        ([0, 1], [0, 0, 1, 1, 1, 1 << 32], 2, 2, [1, 0]),
+    ]:
+        _check(births, boundary, E, T, device, expected)
 
 
-def test_dense_random_matrix():
-    rng = np.random.default_rng(1)
-    columns = [np.flatnonzero(rng.random(300) < p) for p in rng.random(400) ** 2]
-    pivots = reduce_columns(*_matrix(columns), 300)
-    assert pivots.tolist() == _reference(columns)
-    assert (pivots < 0).sum() >= 100
+@pytest.mark.parametrize("density", [.006, .05, .5, 1])
+def test_random_matrices(device, density):
+    rng = np.random.default_rng(42)
+    for shape in [(1, 900), (900, 1), (4000, 17), (17, 4000), (64, 65), (220, 335), (347, 1024)]:
+        _check_matrix(rng.random(shape) < density, rng, device, 5)
+    for trial in range(30):
+        cells = rng.random(rng.integers(6, 130, 2)) < rng.random() ** 3
+        cells[:, 0] = cells[:, -1] ^ cells[:, -2]
+        cells[:, 1:4] = cells[:, -3:]
+        _check_matrix(cells, rng, device, trial % 4)
+
+
+@pytest.mark.parametrize("n", [2, 63, 65, 511, 2049])
+def test_chains(device, n):
+    rng = np.random.default_rng(7)
+    cells = np.eye(n, dtype=bool)
+    cells[np.arange(n - 1), np.arange(1, n)] = True
+    _check_matrix(cells, rng, device)
+    _check_matrix(cells.T, rng, device)
+    cells[-1, 0] = True
+    _check_matrix(cells, rng, device)
+
+
+def test_all_small_matrices(device):
+    """Every binary 3 x 4 matrix as a block of a large one, and transposed."""
+    n = 1 << 12
+    block, bit = np.nonzero(np.arange(n)[:, None] >> np.arange(12) & 1)
+    row, column = 3 * block + bit // 4, 4 * block + bit % 4
+    _check(np.arange(4 * n), row << 32 | column, 4 * n, 3 * n, device)
+    _check(np.arange(3 * n), column << 32 | row, 3 * n, 4 * n, device)
+
+
+@pytest.mark.parametrize("height, width", [(9, 42), (51, 13), (32, 32), (4, 3)])
+def test_scattered_blocks(device, height, width):
+    """Large enough for all passes on the graphics card, also with repeated keys."""
+    rng = np.random.default_rng(314)
+    count = 1 + (90_000 if width == 3 else 9000) // width
+    T, B = count * height, count * width
+    births = 2 * np.arange(B)
+    rows, columns = rng.permutation(T), rng.permutation(B)
+    cells = rng.random((count, height, width)) < rng.uniform(.05, .32, (count, 1, 1))
+    cells[:, :, 0] = cells[:, :, 1]
+    block, i, j = np.nonzero(cells)
+    keys = rows[block * height + i] << 32 | births[columns[block * width + j]]
+    others = np.arange(T) << 32 | 1
+    for extra in (keys[:0], np.r_[keys[::5], keys[::7], keys[::7]]):
+        _check(births, rng.permutation(np.r_[keys, others, extra]), 2 * B, T, device)
+
+
+def test_long_dependencies(device):
+    # One birth depends on more relations than the graphics card follows at once.
+    n = 9000
+    b = np.arange(n)
+    row = np.arange(n - 1) << 32
+    _check(b, np.r_[row | b[-1:0:-1], row | b[-2::-1], (n - 1) << 32 | (n - 1)], n, n, device)
+    # Relations of three terms, nested deeper than the stack of the sparse reduction.
+    for n in (5000, 9000, 17_001):
+        x = np.arange(n - 700, n)
+        row = np.arange(len(x)) << 32
+        _check(np.arange(n), np.r_[row, row | (x - 1), row | x, len(x) << 32 | x[-1]],
+               n, len(x) + 1, device)
+
+
+def test_everything_is_paired_at_once(device):
+    b = np.arange(80_001)
+    _check(b, b << 32 | b, len(b), len(b), device, b)
+
+
+def test_few_used_numbers(device):
+    b = np.array([7, 77, 10 ** 8])
+    _check(b, [7, 77, 10 ** 8, 10 ** 8 << 32 | 77], 10 ** 8 + 1, 10 ** 8 + 1, device)
+
+
+@pytest.mark.parametrize("name", ["_packed", "_words", "_sparse"])
+def test_each_reduction(name):
+    rng = np.random.default_rng(3)
+    found_any = 0
+    for T, B, density in [(300, 400, .01), (900, 1000, .003), (2000, 3000, .001),
+                          (400, 300, .3), (50, 3000, .05)]:
+        for near in (B, 40):
+            # Close columns give long chains of additions.
+            column = (rng.integers(0, B - near + 1, (T, 1))
+                      + np.tile(np.arange(near), (T, 1)))
+            keep = rng.random((T, near)) < min(1, density * B / near)
+            row, j = np.nonzero(keep)
+            keys = np.sort(row << 32 | (column[row, j] + 1))
+            found = getattr(_h1_pairs, name)(keys, B)
+            if found is None and name == "_sparse":
+                continue  # its sums got too long
+            assert found.tolist() == _reference(np.arange(1, B + 1), keys)
+            found_any += 1
+    assert found_any >= 3
 
 
 def test_cancel_pairs():
     entries = torch.tensor([5, 3, 5, 5, 1, 3, 9])
     assert cancel_pairs(entries).tolist() == [1, 5, 9]
     assert cancel_pairs(entries[:0]).tolist() == []
-
-
-def test_killing_triangles():
-    # Edges 0 to 5, births 2, 3 and 5. Edge 1 is no birth and must be ignored.
-    births = torch.tensor([2, 3, 5])
-    boundary = torch.tensor([t << 32 | e for t, e in [(0, 1), (0, 2), (0, 3), (1, 2), (1, 3)]])
-    # Triangle 0 ends the younger class 3. Triangle 1 has the same boundary.
-    assert killing_triangles(births, boundary, 6, 2).tolist() == [-1, 0, -1]
-    assert killing_triangles(births, boundary[:0], 6, 0).tolist() == [-1, -1, -1]
-    assert killing_triangles(births[:0], boundary, 6, 2).tolist() == []

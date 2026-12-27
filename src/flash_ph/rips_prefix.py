@@ -85,13 +85,13 @@ class ListPrefixes:
         axes = graph.axes(begin, self.edges)
         if axes is None:
             return rank
-        x, margin = axes
+        x, margin, short = axes
         d, n = x.shape
         left = rank.new_empty(len(rank) // 4)
         count = torch.zeros(1, dtype=torch.int64, device=x.device)
         kernels.nearby_members[(n,)](
             x, graph.near, graph.near_rank, graph.ptr, graph.degree.bit_length(),
-            left, count, len(left), n, d, begin, self.edges, margin, num_warps=1)
+            left, count, len(left), n, d, begin, self.edges, margin, short, num_warps=1)
         found = int(count)
         return left[:found].sort().values if found <= len(left) else rank
 

@@ -162,6 +162,12 @@ def test_cech_h0_does_not_depend_on_max_dim():
         assert torch.equal(cech_persistence(x, r, max_dim=0)[0], cech_persistence(x, r)[0])
     assert cech_persistence(pair.cuda(), half)[0][:, 1].tolist() == [_round(half), INF]
     assert cech_persistence(twice.cuda(), 1e-200)[0][:, 1].tolist() == [0, 0, INF, INF]
+    # Only the diameter exceeds float32, and only the square of the radius float64.
+    line = torch.tensor([[-2e38], [2e38]], device="cuda")
+    for x, r in ((line, INF), (line, 3e38), (line / 4e38, 1e160)):
+        for dim in (0, 1):
+            deaths = cech_persistence(x, r, max_dim=dim)[0][:, 1].tolist()
+            assert deaths == [float(x[1]), INF]
 
 
 @every_device

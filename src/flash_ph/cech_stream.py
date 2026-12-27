@@ -315,7 +315,7 @@ def stream_diagrams(x: Tensor, max_radius: float) -> tuple[Tensor, Tensor] | Non
     if ((x.double() * scale).float().double() != x.double() * scale).any():
         return _to_matrix(n, "Float32 cannot hold the scaled coordinates")
     c = _Cloud(x[_spatial_order(x)], scale)
-    cutoff = 4 * max_radius ** 2
+    cutoff = 4 * max_radius * max_radius
     cut = min(cutoff * scale ** 2 * (1 + c.margin), 3e38)
     if cut <= 4 * FLOOR:
         return _to_matrix(n, "The radius is too small relative to the extent")

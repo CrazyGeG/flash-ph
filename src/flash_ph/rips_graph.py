@@ -73,22 +73,28 @@ class Graph(NamedTuple):
         out = self.i.new_empty((len(at), 4))
         if len(at):
             kernels.orient[(triton.cdiv(len(at), 256),)](
-                at, self.i, self.j, self.order, self.slot, self.earlier, out, len(at),
+                at.contiguous(), self.i, self.j, self.order, self.slot, self.earlier, out, len(at),
                 BLOCK=256)
         return out
 
-    def axes(self, begin: int, end: int) -> tuple[Tensor, float] | None:
+    def axes(self, begin: int, end: int) -> tuple[Tensor, float, float] | None:
         """Coordinates for float32 tests of links, if they are faster than lists.
 
-        Returns one row per axis, scaled so that the edges are not longer than 1,
-        and the relative error margin of the tests (see ALGORITHM.md).
+        Returns one row per axis, scaled so that the edges are not longer than 1, the
+        relative error margin of the tests, and half the square of the shortest
+        length for which it holds (see ALGORITHM.md).
         """
         d = self.points.shape[1]
         if d > _AXES or end - begin < _AXES_EDGES:
             return None
-        x, *_ = screened(self.points, float(self.length[end - 1]))
-        # Extreme scales need float64.
-        return (x, (8 * d + 64) * 2.0 ** -24) if x.dtype == torch.float32 else None
+        longest = max(float(self.length[end - 1]), 2.0 ** -149)
+        x, *_ = screened(self.points, longest)
+        if x.dtype != torch.float32:
+            return None
+        # Products of shorter lengths may underflow, and lengths below 2**-126 are
+        # stored with fewer digits, so that their order may differ from that here.
+        shortest = max(2.0 ** -39, 2.0 ** (-125 - math.frexp(longest)[1]))
+        return x, (8 * d + 64) * 2.0 ** -24, shortest ** 2 / 2
 
     def lookup(self) -> tuple:
         """Arguments for the kernels that look up edges."""

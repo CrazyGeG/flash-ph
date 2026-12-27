@@ -688,7 +688,9 @@ $(2.5 d + 9)\, u \ell^2$ to first order. A comparison counts as certain if it ex
 $(4 d + 32)\, u \ell^2$. Then $|x - y|$ and $\ell$ differ by more than
 $(1.5 d + 23)\, u \ell$, and their float32 lengths, each off by at most a factor
 $1 \pm u$, are ordered in the same way. Ties are never certain. Edges with
-$\ell^2 < 2^{-79}$, whose squares might underflow, go to the search in lists.
+$\ell < 2^{-39}$, whose squares might underflow, go to the search in lists. So do
+edges whose stored length is below $2^{-125}$, because float32 numbers below $2^{-126}$
+have fewer digits.
 
 ### Simplex ordering and matrix export
 

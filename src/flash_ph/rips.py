@@ -1,6 +1,6 @@
 """Vietoris-Rips filtration in the order of the input points.
 
-Edges come from Triton tiles on CUDA (``edges.py``) or from row tiles on the CPU.
+Edges come from Triton tiles on CUDA (``edges.py``) or an upper-triangle scan on CPU.
 They are sorted by length, then colex, and stored with a per-vertex adjacency.
 Automatic diagrams on CUDA use the lists in ``graph.py`` instead.
 """
@@ -149,30 +149,66 @@ def rips_filtration(
 def _cpu_edge_enumerate(
     pts: Tensor, n: int, max_edge_length: float, *, max_edges: int | None = None,
 ) -> tuple[Tensor, Tensor, Tensor]:
-    """CPU fallback with row tiles and direct coordinate differences."""
-    # cdist can use a matrix product with catastrophic cancellation for
-    # translated clouds.
-    if n < 2:
+    """Scan the upper triangle, pruning by one coordinate for short cutoffs."""
+    if n < 2 or max_edge_length == 0:
         empty = pts.new_empty(0, dtype=torch.int32)
         return empty, empty.clone(), pts.new_empty(0)
-    step = max(1, (1 << 20) // n)
-    sources, targets, distances = [], [], []
-    count = 0
-    for start in range(0, n, step):
-        stop = min(start + step, n)
-        squared = pts.new_zeros((stop - start, n), dtype=torch.float64)
-        for coord in pts.double().unbind(dim=1):
-            delta = coord[start:stop, None] - coord[None, :]
-            # Not addcmul_, which may round the product and the sum at once.
-            squared += delta.square_()
-        # NumPy rounds square roots correctly. torch.sqrt may not on CPU.
-        length = torch.from_numpy(np.sqrt(squared.numpy()))
-        mask = (length < max_edge_length).triu_(diagonal=start + 1)
-        ii, jj = mask.nonzero(as_tuple=True)
-        count += ii.numel()
-        if max_edges is not None and count > max_edges:
+    if max_edges is not None and max_edges < 0:
+        raise ValueError("max_edges must be non-negative")
+    x = pts.detach().double().contiguous().numpy()
+    if n < 256:
+        # Avoid compiling another kernel for a small, one-off query.
+        i, j = np.triu_indices(n, 1)
+        squared = np.zeros(len(i))
+        for coord in x.T:
+            squared += np.square(coord[i] - coord[j])
+        length = np.sqrt(squared)
+        keep = length < max_edge_length
+        if max_edges is not None and np.count_nonzero(keep) > max_edges:
             raise MemoryError("Rips graph exceeds max_simplices")
-        sources.append((ii + start).int())
-        targets.append(jj.int())
-        distances.append(length[ii, jj].float())
-    return torch.cat(sources), torch.cat(targets), torch.cat(distances)
+        return (torch.from_numpy(i[keep].astype(np.int32)),
+                torch.from_numpy(j[keep].astype(np.int32)),
+                torch.from_numpy(length[keep]).float())
+
+    from flash_ph._numba_utils import _distance_batch
+
+    # When the cutoff spans most of the cloud, keep the sequential access
+    # pattern. A projection on the widest axis is useful for short cutoffs.
+    span = np.ptp(x, axis=0)
+    axis = int(span.argmax())
+    index = None
+    if 4 * max_edge_length < span[axis]:
+        index = x[:, axis].argsort(kind="stable").astype(np.int32)
+        x = x[index]
+    else:
+        axis = -1
+
+    # Stop at the edge budget, even for a dense input. Scratch is bounded
+    # independently of the number of potential pairs.
+    pairs = n * (n - 1) // 2
+    limit = pairs if max_edges is None else min(pairs, int(max_edges))
+    capacity = min(1 << 18, pairs, limit + 1)
+    i, j, count = 0, 1, 0
+    parts = []
+    while i < n - 1:
+        u, v = np.empty((2, capacity), np.int32)
+        dist = np.empty(capacity, np.float32)
+        used, i, j = _distance_batch(x, axis, max_edge_length, i, j, u, v, dist)
+        count += used
+        if count > limit:
+            raise MemoryError("Rips graph exceeds max_simplices")
+        if used:
+            parts.append((u[:used], v[:used], dist[:used]))
+        capacity = min(capacity, limit + 1 - count)
+    if not parts:
+        empty = pts.new_empty(0, dtype=torch.int32)
+        return empty, empty.clone(), pts.new_empty(0)
+    u, v, dist = (np.concatenate(col) for col in zip(*parts))
+    del parts
+    if index is not None:
+        a, b = index[u], index[v]
+        u, v = np.minimum(a, b), np.maximum(a, b)
+        del a, b
+        order = np.lexsort((v, u))
+        u, v, dist = u[order], v[order], dist[order]
+    return torch.from_numpy(u), torch.from_numpy(v), torch.from_numpy(dist)

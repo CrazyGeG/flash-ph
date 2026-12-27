@@ -14,6 +14,36 @@ MAX_POOL_ENTRIES = 100_000_000  # Cap pool at 100M entries (~1.2GB)
 
 
 @njit(cache=True)
+def _distance_batch(x, axis, cutoff, i, j, source, target, length):
+    """Fill one batch and return its size and the first unvisited pair.
+
+    For axis >= 0 the points are ordered by x[:, axis]. Once the
+    separation exceeds the cutoff, every later point is too far away.
+    Sum coordinate squares in order without reassociation or contraction.
+    """
+    n, d = x.shape
+    used = 0
+    while i < n - 1:
+        while j < n:
+            if axis >= 0 and x[j, axis] - x[i, axis] > cutoff:
+                break
+            squared = 0.0
+            for k in range(d):
+                delta = x[i, k] - x[j, k]
+                squared += delta * delta
+            distance = np.sqrt(squared)
+            if distance < cutoff:
+                source[used], target[used], length[used] = i, j, distance
+                used += 1
+                if used == len(source):
+                    return used, i, j + 1
+            j += 1
+        i += 1
+        j = i + 1
+    return used, i, j
+
+
+@njit(cache=True)
 def _spanning_forest(edge_i, edge_j, n):
     """Kruskal's algorithm on edges in rank order. Returns the forest ranks."""
     parent = np.arange(n, dtype=np.int32)

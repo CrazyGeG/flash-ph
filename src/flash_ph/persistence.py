@@ -223,9 +223,16 @@ def rips_persistence(
         with torch.cuda.device(device):
             return rips_h1(points, max_edge_length, max_dim)
 
-    if max_dim == 0:
+    if max_dim == 0 or device.type == "cpu":
+        # The CPU backend consumes only the sorted edge list and its forest.
         edge_i, edge_j, dist = sorted_edges(points, max_edge_length)
-        return [_h0_diagram(dist[spanning_forest(edge_i, edge_j, n)], n)]
+        h0 = _h0_diagram(dist[spanning_forest(edge_i, edge_j, n)], n)
+        if max_dim == 0:
+            return [h0]
+        diagrams = _giotto_diagrams(
+            edge_i, edge_j, dist, n, max_dim, max_edge_length, device, collapse=True,
+        )
+        return [h0] + [_sort_diagram(diag) for diag in diagrams]
 
     filt = rips_filtration(points, max_edge_length)
     mst_idx = spanning_forest(filt.edge_i, filt.edge_j, n)

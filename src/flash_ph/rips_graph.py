@@ -12,45 +12,101 @@ import torch
 from torch import Tensor
 import triton
 
-from flash_ph.edges import Tiles, check_count, tile_pairs
+from flash_ph.edges import Tiles, check_count, screened, tile_pairs
 from flash_ph.kernels import tiles as kernels
 
 # Longest neighbour lists for each kernel that sorts them.
 _ROWS = (64, 128, 256, 512, 1024, 2048, 4096)
+# Up to this many blocks of 32 points, a table with an entry for any two of them
+# replaces binary searches. That is 1 GiB for 524,288 points.
+_TABLE_BLOCKS = 1 << 14
+# Coordinates help to search links up to this dimension, and from so many edges on.
+_AXES = 4
+_AXES_EDGES = 1 << 20
 
 
 class Graph(NamedTuple):
     """Edges in filtration order, named by rank, with two orders of neighbours.
 
-    Row e of ``edge`` is (a, b, start, size). End a of edge ab has at most as many
-    earlier neighbours as b. They are the ``size`` entries from ``start`` on of
-    ``near`` and ``near_rank``, which hold the lists of all vertices by rank.
-    ``vertex`` and ``rank`` hold them by vertex, both with row pointers ``ptr``.
-    ``order`` has the edges in tile order, which keeps memory accesses local,
-    and ``order_size`` their sizes. Pairs that are no edges may follow the edges.
+    In tile order, which keeps memory accesses local, edge ``i[t], j[t]`` has rank
+    ``order[t]``, and ``place`` gives t for each rank. There may also be pairs that
+    are no edges. They have the highest ranks and no ``length``.
+
+    ``vertex`` and ``rank`` hold the neighbours of all points by index, ``near``
+    and ``near_rank`` by rank, with row pointers ``ptr``. ``table`` and ``sides``
+    find the edge between two points, see ``lookup_tables``. The table is empty
+    for very many points. ``slot`` has the two positions of each edge in the lists
+    by index, and ``earlier`` how many neighbours come before each entry there.
     """
-    n: int
+    points: Tensor
     length: Tensor
-    edge: Tensor
+    i: Tensor
+    j: Tensor
+    order: Tensor
+    place: Tensor
     ptr: Tensor
     vertex: Tensor
     rank: Tensor
     near: Tensor
     near_rank: Tensor
-    order: Tensor
-    order_size: Tensor
     degree: int
+    table: Tensor
+    sides: Tensor
+    slot: Tensor
+    earlier: Tensor
+
+    @property
+    def n(self) -> int:
+        return len(self.points)
+
+    def ends(self, edge: Tensor | slice) -> Tensor:
+        """The points of some edges, given by rank."""
+        at = self.place[edge]
+        return torch.stack((self.i[at], self.j[at]), dim=1)
+
+    def rows(self, at: Tensor) -> Tensor:
+        """Rows (rank, a, b, size) for some edges, given by position in tile order.
+
+        End a has at most as many earlier neighbours as b. They are its first
+        ``size`` neighbours by rank.
+        """
+        out = self.i.new_empty((len(at), 4))
+        if len(at):
+            kernels.orient[(triton.cdiv(len(at), 256),)](
+                at, self.i, self.j, self.order, self.slot, self.earlier, out, len(at),
+                BLOCK=256)
+        return out
+
+    def axes(self, begin: int, end: int) -> tuple[Tensor, float] | None:
+        """Coordinates for float32 tests of links, if they are faster than lists.
+
+        Returns one row per axis, scaled so that the edges are not longer than 1,
+        and the relative error margin of the tests (see ALGORITHM.md).
+        """
+        d = self.points.shape[1]
+        if d > _AXES or end - begin < _AXES_EDGES:
+            return None
+        x, *_ = screened(self.points, float(self.length[end - 1]))
+        # Extreme scales need float64.
+        return (x, (8 * d + 64) * 2.0 ** -24) if x.dtype == torch.float32 else None
+
+    def lookup(self) -> tuple:
+        """Arguments for the kernels that look up edges."""
+        return (self.table, self.sides, self.ptr, self.vertex, self.rank,
+                triton.cdiv(self.n, 32), self.degree.bit_length())
 
 
-def build(tiles: Tiles, n: int, lengths: Callable[[Tensor, Tensor], Tensor]) -> Graph:
+def build(
+    tiles: Tiles, points: Tensor, lengths: Callable[[Tensor, Tensor], Tensor],
+) -> Graph:
     """Graph of the marked pairs with a finite length."""
+    n = len(points)
     i, j = tile_pairs(tiles)
     E, device = len(i), i.device
     check_count(E)
-    value, order = lengths(i, j).sort(stable=True)
-    rank = i.new_empty(E)
-    rank[order] = torch.arange(E, dtype=torch.int32, device=device)
-    del order
+    value, place = lengths(i, j).sort(stable=True)
+    order = i.new_empty(E)
+    order[place] = torch.arange(E, dtype=torch.int32, device=device)
 
     blocks = triton.cdiv(n, 32)
     block_i, block_j = tiles.i.long(), tiles.j.long()
@@ -67,25 +123,28 @@ def build(tiles: Tiles, n: int, lengths: Callable[[Tensor, Tensor], Tensor]) -> 
     torch.cumsum(ptr, 0, dtype=torch.int32, out=ptr)
 
     start = (tiles.size.cumsum(0) - tiles.size).int()
-    vertex, by_vertex, slot, near, near_rank, place = (i.new_empty(2 * E) for _ in range(6))
+    vertex, rank, slot, near, near_rank, earlier = (i.new_empty(2 * E) for _ in range(6))
     kernels.neighbours[(len(start),)](
-        tiles.i, tiles.j, tiles.bits, start, offset, ptr, rank, vertex, by_vertex, slot)
+        tiles.i, tiles.j, tiles.bits, start, offset, ptr, order, vertex, rank, slot)
+    table = torch.full((blocks ** 2 if blocks <= _TABLE_BLOCKS else 0,), -1,
+                       dtype=torch.int32, device=device)
+    sides = torch.empty(64 * len(start) if len(table) else 0, dtype=torch.int64, device=device)
+    if len(table):
+        kernels.lookup_tables[(len(start),)](
+            tiles.i, tiles.j, tiles.bits, offset, ptr, table, sides, blocks)
     if widest <= _ROWS[-1]:
         stops = torch.searchsorted(degree, degree.new_tensor((0, *_ROWS)), right=True).tolist()
         for width, begin, end in zip(_ROWS, stops, stops[1:]):
             if begin < end:
                 kernels.sort_rows[(end - begin,)](
-                    rows[begin:end], ptr, vertex, by_vertex, near, near_rank, place,
+                    rows[begin:end], ptr, vertex, rank, near, near_rank, earlier,
                     WIDTH=width, num_warps=min(32, width // 64))
     else:
         row = torch.repeat_interleave(ptr.diff().long())
-        key, by = ((row << 32) | by_vertex).sort()
+        key, by = ((row << 32) | rank).sort()
         near.copy_(vertex[by])
         near_rank.copy_(key & 0xFFFFFFFF)
-        place[by] = (torch.arange(2 * E, device=device) - ptr[row]).int()
-    edge, size = i.new_empty((E, 4)), i.new_empty(E)
-    kernels.orient[(triton.cdiv(E, 256),)](
-        i, j, rank, slot, place, ptr, edge, size, E, BLOCK=256)
+        earlier[by] = (torch.arange(2 * E, device=device) - ptr[row]).int()
     edges = int(torch.searchsorted(value, math.inf))
-    return Graph(n, value[:edges], edge, ptr[:n + 1], vertex, by_vertex, near, near_rank,
-                 rank, size, widest)
+    return Graph(points, value[:edges], i, j, order, place, ptr[:n + 1], vertex, rank,
+                 near, near_rank, widest, table, sides, slot, earlier)

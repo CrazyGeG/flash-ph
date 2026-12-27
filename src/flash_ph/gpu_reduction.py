@@ -62,18 +62,29 @@ class _Pivots:
 
     def __init__(self):
         self.keys = None
+        self.used = 0
 
     def append(self, entries, ids, low, n):
         starts = torch.searchsorted(entries, ids * n)
         sizes = torch.diff(starts, append=torch.full_like(starts[:1], len(entries)))
-        if self.keys is not None:
-            starts = torch.cat((self.starts, starts + len(self.entries)))
+        total = self.used + len(entries)
+        if self.keys is None:
+            self.entries = entries
+        else:
+            # Earlier supports are immutable. Grow geometrically so the total
+            # number of copied entries is linear across many streamed batches.
+            if total > len(self.entries):
+                capacity = max(total, self.used + self.used // 2)
+                storage = entries.new_empty(capacity)
+                storage[:self.used].copy_(self.entries[:self.used])
+                self.entries = storage
+            self.entries[self.used:total].copy_(entries)
+            starts = torch.cat((self.starts, starts + self.used))
             sizes = torch.cat((self.sizes, sizes))
             low = torch.cat((self.keys, low))
-            entries = torch.cat((self.entries, entries))
+        self.used = total
         self.keys, order = low.sort()
         self.starts, self.sizes = starts[order], sizes[order]
-        self.entries = entries
 
 
 def _reduce_batch(entries, n, apparent, past, boundary):

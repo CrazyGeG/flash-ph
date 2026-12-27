@@ -23,7 +23,6 @@ from typing import NamedTuple
 
 import torch
 from torch import Tensor
-import triton
 
 from flash_ph import edges
 from flash_ph._h1_pairs import LOW, cancel_pairs, killing_triangles
@@ -468,15 +467,21 @@ def intervals(birth: Tensor, killer: Tensor, value: Tensor) -> Tensor:
 
 
 def _h0(late: Late) -> Tensor:
-    """Squares at which components merge, ascending."""
-    limit, tail, square, *_ = _first_limit(late)
+    """Internal merge values (Rips lengths or squared Čech diameters)."""
+    limit, tail, square, _, graph = _first_limit(late)
+    if graph is not None:
+        # The pilot graph is already sorted and has the requested limit.
+        # Only finite edges have lengths. Other marked pairs stay out.
+        ends = torch.cat((graph.ends(slice(len(graph.length))), tail))
+        joins = spanning_forest(*ends.T.contiguous(), late.n)
+        return torch.cat((graph.length, late.kind.value(square)))[joins]
     i, j = edges.tile_pairs(_tiles(late.points, limit))
     value = pair_squares(late.points, i, j, limit)
     value, order = value.sort(stable=True)
     order = order[value < math.inf]
     ends = torch.cat((torch.stack((i, j), 1)[order], tail))
     joins = spanning_forest(*ends.T.contiguous(), late.n)
-    return torch.cat((value[:len(order)], square))[joins]
+    return late.kind.value(torch.cat((value[:len(order)], square))[joins])
 
 
 def diagrams(kind, points: Tensor, cutoff: float, max_dim: int = 1) -> list[Tensor]:
@@ -511,7 +516,7 @@ def diagrams(kind, points: Tensor, cutoff: float, max_dim: int = 1) -> list[Tens
         elif max_dim:
             merges, *found = h0_h1(late)
         else:
-            merges, found = kind.value(_h0(late)), []
+            merges, found = _h0(late), []
     except torch.cuda.OutOfMemoryError as error:
         raise MemoryError("The diagrams need more memory, please set a smaller cutoff") from error
     merges = kind.unit(merges)

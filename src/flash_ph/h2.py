@@ -84,14 +84,20 @@ def _flow(graph: Graph, ends: Tensor, search: Search, cells: Tensor) -> Tensor:
         kernels.flow[(len(part),)](
             part, ends, search.root, search.start, search.tree, *graph.lookup(), stack, size,
             lost, LOOKUP=len(graph.table) > 0, num_warps=1)
-        if lost > 1:
+        status = int(lost)
+        if status > 1:
             raise RuntimeError("H2 gradient is inconsistent, please report this input")
-        if lost:
+        if status:
+            del stack
             size *= 2
             if size >= 1 << 31:
                 raise MemoryError("Too many entries in one H2 boundary")
         else:
-            done.append((begin << 32) + cancel_pairs(~stack[stack < 0]))
+            # The next batch and the sort may each need another large buffer.
+            keys = stack[stack < 0]
+            del stack
+            done.append((begin << 32) + cancel_pairs(keys.bitwise_not_()))
+            del keys
             begin += len(part)
     return torch.cat(done)
 

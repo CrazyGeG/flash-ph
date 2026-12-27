@@ -319,3 +319,28 @@ def test_diagrams_skip_triangle_table(device, width, monkeypatch):
             ref = [(diam[b], diam.get(d, float("inf"))) for b, d in pairs.items()
                    if d is None or diam[b] < diam[d]]
             torch.testing.assert_close(bars, torch.tensor(ref, device=device).view(-1, 2))
+
+
+def test_streamed_support_offsets_and_growth():
+    from flash_ph.gpu_reduction import _Pivots, _copy
+
+    past = _Pivots()
+    n = (1 << 45) + 37
+    moved = 0
+    expected = {}
+    for b in range(64):
+        # Local column numbers repeat across batches. Their low keys do not.
+        low = torch.tensor([n - b - 1, 500 + b])
+        ids = torch.tensor([1, 3])
+        entries = torch.tensor([n + 1, n + low[0], 3 * n + 2, 3 * n + 7, 3 * n + low[1]])
+        expected[int(low[0])] = [1, int(low[0])]
+        expected[int(low[1])] = [2, 7, int(low[1])]
+        old = getattr(past, "entries", None)
+        past.append(entries, ids, low, n)
+        if old is not None and old.data_ptr() != past.entries.data_ptr():
+            moved += 5 * b
+    assert moved < 4 * past.used
+    targets = torch.arange(len(expected))
+    got = _copy(past.entries, past.starts, past.sizes, targets, n)
+    assert past.keys.tolist() == sorted(expected)
+    assert got.tolist() == [i * n + v for i, k in enumerate(sorted(expected)) for v in expected[k]]

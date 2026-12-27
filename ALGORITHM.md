@@ -21,9 +21,11 @@ The naive approach builds the full filtration (all simplices ordered by diameter
 
 This is why persistent homology is expensive. The art is in **never building most of this**.
 
-## 2. Ripser's Key Insights (What We Build On)
+## 2. Ripser's Key Insights
 
-Ripser (Bauer, 2021) introduced three optimizations that made Rips persistence practical:
+Ripser (Bauer, 2021) introduced three optimizations that made Rips persistence practical. In
+flash-ph, simplex pairs on the CPU still use the first two, and giotto-ph all of them. Automatic
+diagrams follow Section 3 instead.
 
 ### 2.1 Cohomology Instead of Homology
 
@@ -87,9 +89,10 @@ Points are cut into blocks of 32. A tile is a pair of blocks with its
 $32 \times 32$ pairs of points, and one Triton program handles one tile. One pass
 screens each tile. Only pairs that pass are computed again, exactly.
 
-1. **Boxes.** With more than 32,768 tiles, the points are first sorted along a
-   Z-curve through their five widest axes. One program compares the bounding boxes
-   of $32 \times 32$ pairs of blocks. The gap between two boxes is at most each
+1. **Boxes.** With more than 1.5 million pairs, the points are first sorted along a
+   Z-curve through their five widest axes. Cells of the curve with more than 32 points, as in
+   dense parts or next to a distant point, get a finer curve of their own. With more than 32,768 tiles, one program
+   compares the bounding boxes of $32 \times 32$ pairs of blocks. The gap between two boxes is at most each
    distance between their points, and it has the same relative rounding error.
    Tiles whose gap exceeds $\varepsilon$ by more than that are never visited. For 200,000 points in
    the unit square and $\varepsilon = 0.012$, 80 thousand of 19.5 million remain.
@@ -121,7 +124,8 @@ points. Beyond that, binary searches remain.
 
 ### 3.2 Edges and triangles that matter
 
-Order the edges by length, and equal ones by rank. An edge is **critical** if it joins two
+Order the edges by length, and equal ones by their place in the tiles, or beyond the graph by the
+numbers of their points. An edge is **critical** if it joins two
 components or starts an H1 class. Every other edge $pq$ has a **witness** $s$: triangle
 $pqs$ has the same value, and $ps$ and $qs$ come earlier. Then $\partial(pqs)$ replaces
 $pq$ by $ps + qs$ in every later boundary, and the pair of $pq$ and $pqs$ has length zero.
@@ -148,8 +152,10 @@ ASAph use as well. It holds for any order of the edges and needs no metric.
    smaller values. A right triangle counts like an obtuse one if $pq$ has such a witness.
    Otherwise it is kept.
 3. If three triangles $pqs$, $prs$ and $qrs$ have smaller values than $pqr$ for some fourth
-   point $s$, their boundaries add up to that of $pqr$. Every point inside the ball of an
-   acute triangle does this. Any total order of the triangles that refines their values
+   point $s$, their boundaries add up to that of $pqr$. Every point $s$ inside the ball of an
+   acute triangle does this. Their balls are not larger than that one, and an equal one would
+   be the same ball. As $s$ is not on its sphere, it would have two of the corners at opposite
+   ends of a diameter, which excludes an acute triangle. Any total order of the triangles that refines their values
    makes the removals well founded, in any order.
 
 **One point can settle an edge.** Let $u$ be the coordinate of a point $s$ along $pq$ from
@@ -189,10 +195,12 @@ program per point $a$ handles 32 of its edges $ab$ at a time, together with 32 o
 neighbours. The coordinates of 32 neighbours serve all 1,024 combinations from registers.
 The first pass finds the member of each link closest to the middle of $ab$, or none. The
 second one tests whether that member sees all others. Comparisons within the rounding error
-count against a decision, and the edges that are left go to the search in lists.
+count against a decision, and the edges that are left go to the search in lists. If more than half
+of them are left, that search takes all. H2 needs more than one member of each link and always
+uses the lists or the rows below.
 
-**Rips links in dense graphs.** With many coordinates and no cutoff, links have thousands of
-vertices, but almost all are connected. For up to 32,768 points, rows of adjacency bits prove
+**Rips links in dense graphs.** If the average degree is well above $n / 16$, links have thousands
+of vertices, but almost all are connected. For up to 32,768 points, rows of adjacency bits prove
 this. The edges are cut into ranges that each add 4% to the graph. For an edge between graphs
 $G_0 \subset G_1$, common neighbours in $G_0$ are certain members of the link, and every
 member is a common neighbour in $G_1$. If edges of $G_0$ connect all possible members to one
@@ -223,14 +231,15 @@ centre, a few thousand remain.
 one atomic minimum per edge and end. Following the choices, edges come earlier and earlier
 until two components choose each other. That edge is marked once, the others at their
 components, and the smaller of the last two components names the union
-(`kernels/gradient.py`). Below 32,000 edges, Kruskal's algorithm on the CPU is faster. Critical
-edges outside the forest are the H1 births.
+(`kernels/gradient.py`). Below 32,000 edges, or 200,000 for fewer than 4,096 points, Kruskal's
+algorithm on the CPU is faster. It also takes over if a chain of choices has more than 32 edges.
+Critical edges outside the forest are the H1 births.
 
 **Gradient flow.** The boundary of each needed triangle is brought down to births: an edge
 with a witness is replaced by the two edges to it, and forest edges drop out. This is the
 gradient flow of a discrete Morse function, as in the distilled filtration of Koyama, Robins
 and Turner ([arXiv:2412.07805](https://arxiv.org/abs/2412.07805)). One warp handles one
-triangle, or four short ones, with its pending edges in registers. The last pair of
+triangle, with its pending edges in registers. The last pair of
 edges goes first, so that a path of 4,000 edges needs 13 slots. Equal births cancel at the
 end. Rows that need more than 32 slots are finished with sorts over all of them.
 
@@ -261,8 +270,9 @@ edges often join an outlier or a distant cluster. For Rips with different length
 critical edges form the relative neighbourhood graph, and Koyama et al. count them to stop once
 all classes are dead.
 
-With more than 1.5 million pairs below the cutoff, the first graph has about 24 edges per
-point, and at least 262,144. Later critical edges are found without listing the pairs
+The first graph has about 24 edges per point, and at least 262,144. This needs at most 64
+coordinates, and 8 times as many pairs below the cutoff. Otherwise there is only one graph
+with all of them. Later critical edges are found without listing the pairs
 (Section 3.6). Then the limit is set a little behind the last one, unless leaving out the last
 $n / 64$ makes the graph much smaller. If classes are left at the limit, the triangles
 that end them are searched among later pairs. If that would take longer than a larger graph,
@@ -282,21 +292,26 @@ The sample only saves time. The result is always that of the whole filtration.
 Let $T$ be the limit of the graph. A critical edge from there on has at least length $T$. A
 needed triangle with a value from $T$ on has a longest edge of at least that length for Rips,
 and of at least $\sqrt{3/4}$ of it for Čech. The graph has the nearest neighbours of every
-point, and one point may settle a pair by the rule of Section 3.2. All tests run from
-coordinates with up to 64 axes, and pairs that no test settles are scanned.
+point, and one point may settle a pair by the rule of Section 3.2. If a point has fewer than 32
+neighbours there, as in the sparse parts of a cloud of uneven density, 32 points on both sides of it
+on the Z-curve are added to its list. All tests run from float32
+coordinates with up to 64 axes, and pairs that no test settles are scanned. With more axes, a cloud
+without a cutoff must fit into one graph with all pairs, which limits it to about 20,000 points.
 
 1. **Blocks.** One program per point $p$ compares its 32 nearest neighbours with balls around
    blocks of 1,024 and then 32 consecutive points $q$. With $t$ the angle between $ps$ and
    $pq$ and $\rho = |ps| / |pq|$, the rule is $\cos t - \rho > \sqrt w \sin t$, and both $t$
-   and $\rho$ are largest for one point of the ball.
+   and $\rho$ are largest for one point of the ball. So one neighbour settles pairs of any
+   length, also those with a very distant point.
 2. **Lunes with a centre.** On a curve, chords leave the directions of near neighbours. For
    Rips, take a point $p$, a block of points $q$, and a point $s$ near the middle. If every
    group of points that may meet the lune of any pair $pq$ is closer to $s$ than $|pq|$, all
    these links are cones with apex $s$. Balls around about 512 groups decide this. A sample of
    the blocks tells whether it is worth the time. For 16,000 points on a circle this reduces
    the time from 11 to 0.4 s.
-3. **Pairs.** For the blocks that are left, one program tests 32 pairs against 64 near
-   neighbours of $p$ and 32 points of a sample, then against near neighbours of $q$.
+3. **Pairs.** For the blocks that are left, one program tests 32 pairs against 32 near
+   neighbours of $p$, or 64 if triangles are wanted, and 32 points of a sample. Then it tests them
+   against near neighbours of $q$.
 4. **Scans.** A program per pair reads blocks of 128 points whose balls meet the region of
    possible witnesses, the nearest one to the middle first. It returns a witness, or that a
    point settles the pair. For Rips, up to eight points of the link that do not see each other
@@ -304,9 +319,10 @@ coordinates with up to 64 axes, and pairs that no test settles are scanned.
    For Čech, one pass finds the earliest triangle on the pair in float64. A second one lists
    those below the cutoff that this one and four points close to the middle do not make
    redundant, and further programs test each against all points near its ball.
-5. **Equal balls.** Before the scans, a few points close to the middle of each pair test the
-   Čech rule in float64, with the bound for the last death as cutoff. On a circle, this settles
-   nearly all of the pairs whose triangles contain the centre.
+5. **Equal balls.** If more than 65,536 pairs are left and a sample bounds the last death, the
+   Čech rule is tested in float64 before the scans, with that bound as cutoff. A witness of
+   each pair and a few points next to it on the Z-curve are tried. On a circle, this
+   settles nearly all of the pairs whose triangles contain the centre.
 
 Edges in the boundaries of late triangles that are not in the graph get witnesses in the same
 way, and rows behind those of the graph. Then the flow of Section 3.4 handles them like others.
@@ -391,6 +407,16 @@ Where:
 
 ## 5. Correctness Guarantees
 
+### Independent references
+
+The tests compare automatic diagrams with other computations of the same filtration, in every
+digit of the float32 endpoints. `testing/reference.py` reduces the boundary matrix of all simplices,
+with rational arithmetic for about a dozen points and float64 values for about a hundred. Larger
+Rips clouds are compared with giotto-ph, and Čech clouds with alpha complexes that GUDHI
+computed in exact arithmetic. Results for a part of all pairs must agree with those of one graph
+with all pairs, whatever the internal limits are. Edges, triangles, links and boundaries are also checked
+against their definitions.
+
 ### Diagram comparisons with Ripser
 
 The persistence benchmark checks each timed cloud against Ripser, outside
@@ -431,7 +457,7 @@ is 0.4 GB for 10 million points.
 The edge list and CSR adjacency require $O(n+E)$ storage. The graph of automatic diagrams and
 its search take about 140 bytes per edge, and the table of tiles 4 bytes per $32^2$ pairs of
 points, up to 1 GiB. If the pairs below the cutoff do not fit, the largest graph takes up to 70%
-of the free memory at 200 bytes per edge, and the rest is left to the scans of Section 3.6.
+of the free memory at an assumed 200 bytes per edge, and the rest is left to the scans of Section 3.6.
 With more than 64 coordinates, a matrix of $n^2$ float32 lengths is used if it takes at most a
 quarter of the free memory. The bit rows of Section 3.3 need a matrix of $n^2$ int32 edge ranks
 and at most 4 GiB for the growing graphs. CPU simplex pairs store four int32 arrays of length $T$
@@ -480,8 +506,11 @@ round to the same float32 value during conversion remain indistinguishable.
 - Edges of equal length are ordered by their colex index. Automatic diagrams use the
   order of the tiles instead, and beyond the graph the numbers of the points. That does not
   change the diagram. Repeated points are merged first, which only adds zero H0 bars.
-- Čech ball values are computed in float64 from the squares of the three sides, in a form that
-  does not cancel for thin triangles. Radii are rounded once to float32.
+- Čech ball values are computed in float64 from the squares of the sides, in a form that
+  does not cancel for thin simplices, and radii are rounded once to float32. Exact arithmetic can
+  decide otherwise if a value is within a few units in the last place of float64 from the cutoff,
+  or from the middle between two float32 numbers. Only tetrahedra near a finite cutoff are
+  compared in integers. So a triangle whose circumradius equals `max_radius` may be included.
 
 **Lengths from float32 arithmetic.** On many GPUs float64 is 32 to 64 times slower
 than float32. That does not matter for the few pairs of a sparse graph. The matrix of
@@ -528,18 +557,33 @@ have fewer digits.
 each rounded once, and divide by $|pq|^2$. This gives $\delta$ and $h^2$ of Section 3.2 within
 $9u$, and the rule allows for $10^{-6}$ in both. Comparisons between balls have a relative margin
 of $10^{-5}$. What float32 cannot decide is searched again in float64. A point counts as inside
-a ball if it is so by a relative margin of $10^{-10}$ in float64. A simplex within it is kept.
+a ball if it is so by a relative margin of $(d + 8)\, 2^{-47}$ in float64, which is 64 times the
+rounding error. A simplex within it is kept.
 Edges whose squares differ by a factor of $2^{90}$ or more are searched with separate scales.
 
 **Pairs beyond the graph.** The scans work from float32 coordinates, scaled by a power of two so
-that the longest pair is near 1. With $d$ coordinates, sums of rounded squares have a relative error
-of at most $(d + 3)\,u$ each, and all tests allow for $\eta = (8d + 32)\,u$. For whole blocks of
-points $q$, the rule is a condition on the angle between $s - p$ and $q - p$. A lower bound for its
-cosine is $\cos t - \eta$, and the sine follows from that. Balls around blocks and groups of
-points include the errors of their centres and radii. Coordinates above $2^{55}$ after scaling could
-overflow, and squares below $2^{-80}$ lose digits. Such clouds are left to larger graphs. If float32
+that the cutoff is near 1, or without one the largest coordinate near $2^{25}$. With $d$
+coordinates, sums of rounded squares have a relative error
+of at most $(d + 3)\,u$ each, and all tests allow for $\eta = (8d + 32)\,u$.
+
+Tests with a near neighbour $s$ of $p$ use the products $(s - p) \cdot (q - p)$. Differences of
+coordinates have a relative error of at most $u$, so the part of $s - p$ along $pq$ is known up to
+$(2d + 8)\,u\,|ps|$, and the depth of $s$ times $|pq|$ up to $(3.5d + 13)\,u\,|ps|$. Both are less
+than $\frac12 \eta |ps|$, however long $pq$ is. The squared distance of $s$ from the line is at most
+$(1 + \eta)|ps|^2$ minus the square of the computed part. Every rule must also hold with
+$2^{-20} \eta$ to spare, in units of $|pq|^2$. That is far more than the rounding of squares and
+balls in float64. So the searches there find a witness as well, and a point that sees a whole link does
+so for rounded lengths, too. Points closer than $2^{-48}$ to $p$ are not used, because their squares
+may have lost digits. For whole blocks of points $q$, the rule is a condition on the angle $t$
+between $s - p$ and $q - p$. A lower bound for its cosine is $\cos t - \eta$, and the sine
+follows from that.
+
+Balls around blocks and groups of points include the errors of their centres and radii. If float32
 leaves the choice of a witness open, a second scan compares float64 sums, and for Rips the
-numbers of the points if they agree.
+numbers of the points if they agree. Coordinates above $2^{55}$ after scaling could overflow, and
+squares below $2^{-80}$ lose digits. That happens if the limit of the graph is $2^{65}$ times shorter
+than the largest coordinate. Such clouds are left to larger graphs. A cutoff beyond all values
+counts as none.
 
 ### Simplex ordering and matrix export
 
@@ -672,7 +716,7 @@ The first GPU-accelerated Rips PH software. Parallelizes apparent pair detection
 
 ### 8.3 giotto-ph (Burella Schiavo et al., 2021)
 
-Lockfree multicore C++ implementation of ripser + GUDHI edge collapse. Establishes the CPU state-of-the-art, surpassing Ripser++ with 5-10 CPU cores. flash-ph uses giotto-ph as its C++ reduction backend for automatic diagrams.
+Lockfree multicore C++ implementation of ripser + GUDHI edge collapse. Establishes the CPU state-of-the-art, surpassing Ripser++ with 5-10 CPU cores. flash-ph uses giotto-ph for diagrams on the CPU and with `backend="giotto"`.
 
 - Burella Perez, J., Hauke, S., Lupo, U., Caorsi, M., and Dassatti, A. "giotto-ph: A Python Library for High-Performance Computation of Persistent Homology of Vietoris-Rips Filtrations." *arXiv:2107.05412*, 2021.
 
@@ -697,7 +741,7 @@ flash-ph uses this rule in two places. Automatic CUDA diagrams search the compon
 
 The first fully GPU-parallelized *explicit* boundary matrix reduction. Uses spectral sequence decomposition to partition the boundary matrix into blocks with dynamic load balancing. Reports **62-88x average speedup** (up to 775x peak) over serial reduction.
 
-This is the most promising complement to flash-ph: SpecSeq++ parallelizes the *reduction* stage (the part flash-ph delegates to CPU). Combining flash-ph's GPU sparse complex construction with SpecSeq++-style GPU reduction could eliminate the dense-regime bottleneck entirely.
+It reduces a matrix that is given, whereas most of flash-ph is about finding the few rows and columns that matter. What is left is small, and its first part is paired on the GPU as well.
 
 - Li, Q., Huang, Z., Chen, Y., Hu, D., Dai, Z., Yu, M., and Liu, Z. "SpecSeq++: A high parallel boundary matrix reduction to support real large-scale point clouds." *JPDC*, Vol. 198, 2025.
 

@@ -19,8 +19,8 @@ from __future__ import annotations
 import triton
 import triton.language as tl
 
-from flash_ph.kernels.late import ball_value, least, wide
-from flash_ph.kernels.tiles import locate, lower_bound
+from flash_ph.kernels.late import _ball, ball_value, least, settles, wide, widest
+from flash_ph.kernels.tiles import append_rows, locate, lower_bound
 
 # Bounds for the absolute error of ``depth`` and ``off`` from rounded squares.
 _ERROR = tl.constexpr(1e-6)
@@ -32,24 +32,6 @@ _BEYOND = tl.constexpr(1e18)
 
 
 @triton.jit
-def _ball(x, y, z):
-    """Squared ball diameter of a triangle from its squared sides.
-
-    With sides a <= b <= c the denominator does not cancel for thin triangles,
-    so the relative error stays at a few units of rounding.
-    """
-    low = tl.minimum(x, y)
-    high = tl.maximum(x, y)
-    a = tl.minimum(low, z)
-    b = tl.maximum(low, tl.minimum(high, z))
-    c = tl.maximum(high, z)
-    t = (b - c) + a
-    acute = t > 0
-    ratio = (t / tl.where(acute, a, 1.0)) * (t / tl.where(acute, b, 1.0))
-    return tl.where(acute, c / (1 - ratio * 0.25), c)
-
-
-@triton.jit
 def nearby_witnesses(
     X, SQUARE, NEAR, NEAR_RANK, TABLE, SIDES, PTR, NBR, RANK, blocks, steps,
     FACES, LEFT, COUNT, CAPACITY, n, d, begin, end, cut, error, LOOKUP: tl.constexpr,
@@ -58,7 +40,7 @@ def nearby_witnesses(
 
     One program takes a point p and 32 edges pq with q > p at a time, and tests the
     32 nearest neighbours s of p from coordinates. FACES gets the edges ps and qs
-    to the deepest s. The other edges go to LEFT as rows (rank, p, q, size), like
+    to the deepest one of those that do. The other edges go to LEFT as rows (rank, p, q, size), like
     those of ``orient``.
     """
     p = tl.program_id(0)
@@ -82,34 +64,17 @@ def nearby_witnesses(
             delta = tl.load(axis + s, on, 0.0) - origin
             own += delta * delta
             inner += delta[:, None] * (tl.load(axis + q, mine, 0.0) - origin)[None, :]
-        # In units of L: products (s - p)(q - p) and squares |ps|^2.
-        inner = inner / L[None, :]
-        depth = inner - own[:, None] / L[None, :]
-        skew = 2 * inner - 1
-        off = tl.maximum(0.25 - depth - skew * skew * 0.25, 0.0)
-        # Only earlier edges count. Far points could overflow.
-        depth = tl.where(nearer[:, None] < e[None, :], depth, -1.0)
-        sure = depth - error
-        rules = (sure > 0) & (sure * sure > wide(cut, L, _ERROR, 1 / 3)[None, :] * (off + error))
+        rules, depth = settles(inner, own[:, None], L[None, :], cut, error, 1 / 3, True, False)
+        # Only earlier edges count.
+        rules = rules & (nearer[:, None] < e[None, :])
         done = mine & (tl.max(rules.to(tl.int32), 0) > 0)
-        pick = start + tl.argmax(depth, 0).to(tl.int32)
+        pick = start + tl.argmax(tl.where(rules, depth, -1.0), 0).to(tl.int32)
         m = tl.load(NEAR + pick, done, 0)
         other, _ = locate(TABLE, SIDES, PTR, NBR, blocks, steps, q, m, done, LOOKUP)
         out = FACES + 2 * e.to(tl.int64)
         tl.store(out, tl.load(NEAR_RANK + pick, done, 0), done)
         tl.store(out + 1, tl.load(RANK + other, done, 0), done)
-        left = mine & ~done
-        one = left.to(tl.int64)
-        found = tl.sum(one, 0)
-        if found > 0:
-            slot = tl.atomic_add(COUNT, found) + tl.cumsum(one, 0) - 1
-            size = lower_bound(NEAR_RANK, tl.where(left, start, 0),
-                               tl.where(left, stop, 0), e, steps) - start
-            left = left & (slot < CAPACITY)
-            tl.store(LEFT + 4 * slot, e, left)
-            tl.store(LEFT + 4 * slot + 1, p, left)
-            tl.store(LEFT + 4 * slot + 2, q, left)
-            tl.store(LEFT + 4 * slot + 3, size, left)
+        append_rows(LEFT, COUNT, CAPACITY, NEAR_RANK, start, stop, steps, mine & ~done, e, p, q)
         at += 32
 
 
@@ -194,16 +159,11 @@ def lens(
     face = tl.load(RANK + place, inside, 0)
     tl.store(FACES + 2 * e + 1, tl.where(inside, face, code))
 
-    depth = (L - total) / L * 0.5
-    skew = tl.where(hit, a - b, 0.0) / L
-    off = tl.maximum(0.25 - depth - skew * skew * 0.25, 0.0)
-    sure = depth - _ERROR
-    # The largest value of ``wide`` that some point rules out.
-    ruled = tl.max(tl.where(hit & (sure > 0), sure * sure / (off + _ERROR), 0.0), 0)
+    ruled = tl.max(tl.where(hit, widest(L, a, b, _ERROR), 0.0), 0)
     if ruled <= wide(cut, L, _ERROR, 1 / 3):
         a = tl.where(hit, a, 1.0)
         b = tl.where(hit, b, 1.0)
-        ball = _ball(L, a, b)
+        ball = _ball(L, a, b, 0.0, UP=False)
         limit = ball * (1 - _MARGIN)
         # The ball of pqx is that of pq then, smaller than that of acute triangles on
         # pq. Rounded balls would miss this for nearly right triangles.
@@ -228,14 +188,14 @@ def lens(
             by = tl.load(NEAR_SQUARE + start + pick)
             place, _ = locate(TABLE, SIDES, PTR, NBR, blocks, steps, q, y, True, LOOKUP)
             ay = tl.load(SQUARES + place)
-            bally = _ball(L, ay, by)
+            bally = _ball(L, ay, by, 0.0, UP=False)
             bound = bally * (1 - _MARGIN)
             other = hit & (lane != pick)
             seen, near = locate(TABLE, SIDES, PTR, NBR, blocks, steps, y, x,
                                 other & (todo | third), LOOKUP)
             h = tl.load(SQUARES + seen, near, 1.0)
-            with_p = _ball(b, by, h)
-            with_q = _ball(a, ay, h)
+            with_p = _ball(b, by, h, 0.0, UP=False)
+            with_q = _ball(a, ay, h, 0.0, UP=False)
             if EXACT:
                 cover = _earlier(value, order, y, x)
                 # The point that is deepest in the ball of pqy. The weights are those of

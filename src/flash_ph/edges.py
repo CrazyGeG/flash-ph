@@ -1,4 +1,4 @@
-"""Edges of a Rips filtration on CUDA.
+"""Pairs of points below a cutoff on CUDA, the edges of Rips and Čech filtrations.
 
 Boxes around blocks of 32 points rule out most tiles of 32 x 32 pairs. One
 float32 pass over the others marks every pair that may be an edge. Float64 sums
@@ -74,17 +74,39 @@ def _spread(axes: int, bits: int, device) -> Tensor:
 
 
 def spatial_order(points: Tensor) -> Tensor:
-    """Permutation of the points along a Z-curve through their five widest axes."""
+    """Permutation of the points along a Z-curve through their five widest axes.
+
+    Cells with many points get a finer curve of their own. They occur in very dense parts, and
+    everywhere if there is a distant point.
+    """
     low, high = points.aminmax(dim=0)
     width, axes = (high.double() - low).topk(min(5, points.shape[1]))
-    bits = min(16, 62 // len(axes))
-    scale = ((1 << bits) - 1) / width[0].clamp_min(1e-300)
-    cell = ((points[:, axes].double() - low[axes]) * scale).long()
-    part = _spread(len(axes), bits, points.device)[cell]
-    key = part[:, 0]
-    for k in range(1, len(axes)):
-        key = key | (part[:, k] << k)
-    return key.argsort(stable=True)
+    x, low, width = points[:, axes].double(), low[axes].double()[None], width[:1]
+    n, d = x.shape
+    bits = min(16, 62 // d)
+    spread = _spread(d, bits, points.device)
+    order = torch.arange(n, device=points.device)
+    cell = torch.zeros_like(order)
+    for _ in range(4):
+        scale = ((1 << bits) - 1) / width.clamp_min(1e-300)
+        part = spread[((x - low[cell]) * scale[cell, None]).long()]
+        key = part[:, 0]
+        for k in range(1, d):
+            key = key | (part[:, k] << k)
+        key, by = key.sort(stable=True)
+        if len(low) > 1:
+            cell, again = cell[by].sort(stable=True)
+            key, by = key[again], by[again]
+        order = order[by]
+        new = (key.diff() != 0) | (cell.diff() != 0)
+        cell = torch.cat((cell.new_zeros(1), new.cumsum(0)))
+        if not (cell[32:] == cell[:-32]).any():
+            break
+        x = x[by]
+        index, box = cell[:, None].expand(n, d), x.new_empty((int(cell[-1]) + 1, d))
+        low = box.scatter_reduce(0, index, x, "amin", include_self=False)
+        width = (box.scatter_reduce(0, index, x, "amax", include_self=False) - low).amax(1)
+    return order
 
 
 def _screen(cutoff: float, d: int) -> tuple[float, float]:
@@ -180,7 +202,7 @@ def tile_pairs(tiles: Tiles) -> tuple[Tensor, Tensor]:
     stop = tiles.size.cumsum(0)
     total = int(stop[-1]) if len(stop) else 0
     if total > _INT32_MAX:
-        raise OverflowError("Rips edge offsets exceed int32")
+        raise OverflowError("Edge offsets exceed int32, please set a smaller cutoff")
     i, j = tiles.i.new_empty(total), tiles.i.new_empty(total)
     if total:
         kernels.tile_pairs[(len(stop),)](
@@ -188,29 +210,21 @@ def tile_pairs(tiles: Tiles) -> tuple[Tensor, Tensor]:
     return i, j
 
 
-def pair_lengths(points: Tensor, i: Tensor, j: Tensor, cutoff: float) -> Tensor:
+def pair_lengths(points: Tensor, i: Tensor, j: Tensor, cutoff: float, squares=False) -> Tensor:
     """Float64 lengths, rounded once to float32, or -1 from the cutoff on."""
-    out = points.new_empty(len(i))
+    out = points.new_empty(len(i), dtype=torch.float64 if squares else torch.float32)
     if len(i):
         # Triton passes Python floats as float32, so the cutoff goes by pointer.
         cutoff = torch.tensor([cutoff], dtype=torch.float64, device=points.device)
         kernels.pair_lengths[(triton.cdiv(len(i), 128),)](
             points.contiguous(), i.contiguous(), j.contiguous(), out, cutoff,
-            len(i), points.shape[1],
-            BLOCK=128, enable_fp_fusion=False)
+            len(i), points.shape[1], BLOCK=128, SQUARES=squares, enable_fp_fusion=False)
     return out
 
 
 def pair_squares(points: Tensor, i: Tensor, j: Tensor, cutoff: float = math.inf) -> Tensor:
     """Float64 squares of the same lengths, infinite from the squared cutoff on."""
-    out = points.new_empty(len(i), dtype=torch.float64)
-    if len(i):
-        cutoff = torch.tensor([cutoff], dtype=torch.float64, device=points.device)
-        kernels.pair_squares[(triton.cdiv(len(i), 128),)](
-            points.contiguous(), i.contiguous(), j.contiguous(), out, cutoff,
-            len(i), points.shape[1],
-            BLOCK=128, enable_fp_fusion=False)
-    return out
+    return pair_lengths(points, i, j, cutoff, squares=True)
 
 
 @lru_cache(maxsize=None)
@@ -285,9 +299,11 @@ def check_finite(length: Tensor, cutoff: float) -> None:
 
 def check_count(edges: int, max_edges: int | None = None) -> None:
     if max_edges is not None and edges > max_edges:
-        raise MemoryError(f"more than {max_edges} edges exceed max_simplices or the memory")
-    if 2 * edges > _INT32_MAX:
-        raise OverflowError("Rips adjacency offsets exceed int32")
+        raise MemoryError(f"More than {max_edges} edges exceed max_simplices or the memory, "
+                          "please set a smaller cutoff")
+    # Kernels read up to 32 entries beyond the end of a list, which a mask leaves out.
+    if 2 * edges > _INT32_MAX - 32:
+        raise OverflowError("Offsets of neighbour lists exceed int32, please set a smaller cutoff")
 
 
 def edge_list(

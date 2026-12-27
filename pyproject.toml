@@ -5,7 +5,7 @@ build-backend = "hatchling.build"
 [project]
 name = "flash-ph"
 dynamic = ["version"]
-description = "GPU-accelerated exact Rips persistent homology"
+description = "GPU-accelerated exact Rips and Čech persistent homology"
 readme = "README.md"
 license = "MIT"
 requires-python = ">=3.10"
@@ -23,10 +23,10 @@ classifiers = [
   "Environment :: GPU :: NVIDIA CUDA",
 ]
 dependencies = [
-  "numpy",
+  "numpy>=1.24",
   "scipy",
   "torch>=2.5",
-  "numba",
+  "numba>=0.60",
   "giotto-ph",
 ]
 

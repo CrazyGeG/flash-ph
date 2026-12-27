@@ -26,9 +26,6 @@ from flash_ph import late as shared
 from flash_ph.late import MAX_AXES, Late, coordinate_error, emit
 from flash_ph.rips import _as_points
 
-# Relative margin of "clearly" inside or obtuse. A simplex within it is kept,
-# which is always exact and only costs time.
-_MARGIN = 1e-10
 # Points tried as fourth points before each third point decides its own triangle. If they
 # leave more than ``_MOST`` triangles on an edge, float64 decides.
 _CENTRAL = 3
@@ -38,6 +35,14 @@ _MANY = 1 << 16
 # Squares that differ by more than this factor need separate scales in float32.
 _BAND = 2.0 ** -90
 _FAR = 2.0 ** 60
+
+
+def margin(d: int) -> float:
+    """Relative margin of "clearly" inside or obtuse, by float64 squares of d coordinates.
+
+    It is 64 times their error. A simplex within it is kept, which only costs time.
+    """
+    return (d + 8) * 2.0 ** -47
 
 
 def _ball_values(longest: Tensor, a: Tensor, b: Tensor) -> Tensor:
@@ -94,7 +99,7 @@ def _settle(graph: Graph, faces: Tensor, begin: int, end: int, limit: float) -> 
                     MOST=_MOST, **options, **width)
         return emit(launch, 3, device, max(1 << 16, len(rows)))
 
-    exact = torch.cat((squares.new_tensor([_MARGIN]), squares))
+    exact = torch.cat((squares.new_tensor([margin(d)]), squares))
     out = triangles(rows, EXACT=False)
     unclear = faces[begin:end, 0] == -3
     if unclear.any():
@@ -122,14 +127,14 @@ class Cech:
 
     @staticmethod
     def unit(value: Tensor) -> Tensor:
-        """Radii."""
+        """What diagrams show of the internal values: radii."""
         return (value.sqrt() / 2).float()
 
     @staticmethod
     def is_witness(late: Late, i: Tensor, j: Tensor, m: Tensor) -> Tensor:
         """Whether m is clearly inside the ball of ij."""
         total = pair_squares(late.points, i, m) + pair_squares(late.points, j, m)
-        return total < pair_squares(late.points, i, j) * (1 - _MARGIN)
+        return total < pair_squares(late.points, i, j) * (1 - margin(late.d))
 
     @staticmethod
     def search(graph: Graph, limit: float, rows: int) -> Search:
@@ -147,7 +152,8 @@ class Cech:
         triangles = triangles[triangles[:, 2] < triangles[:, 0]]
         sides = squares[triangles.T]
         ball = _ball_values(*sides)
-        keep = (sides[1] + sides[2] >= sides[0] * (1 - _MARGIN)) & (ball < limit)
+        clear = 1 - margin(graph.points.shape[1])
+        keep = (sides[1] + sides[2] >= sides[0] * clear) & (ball < limit)
         ball, order = ball[keep].sort(stable=True)
         return Search(faces, triangles[keep][order], ball)
 
@@ -160,7 +166,7 @@ class Cech:
         """
         if late.cutoff == math.inf or len(pairs) < _MANY:
             return pairs
-        near = late.witnesses(pairs, stop=True)
+        near, error = late.witnesses(pairs, stop=True), margin(late.d)
         done, pairs, near = pairs[near < 0], pairs[near >= 0], near[near >= 0]
         for step in (0, 1, -1, 2, -2, 4, -4, 8, -8):
             p, q = pairs.T.contiguous()
@@ -168,47 +174,50 @@ class Cech:
             L, a, b = (pair_squares(late.points, *ends) for ends in ((p, q), (p, s), (q, s)))
             depth = (L - a - b) / (2 * L)
             off = (0.25 - depth - ((a - b) / L) ** 2 / 4).clamp_min(0)
-            wide = (late.cutoff / L * (1 + 1e-12) - 1).clamp(0, 1 / 3)
-            sure = depth - 1e-12
-            left = (sure <= 0) | (sure * sure <= wide * (off + 1e-12))
+            wide = (late.cutoff / L * (1 + error) - 1).clamp(0, 1 / 3)
+            sure = depth - error
+            left = (sure <= 0) | (sure * sure <= wide * (off + error))
             pairs, near = pairs[left], near[left]
         return torch.cat((done, pairs))
 
     @staticmethod
-    def late_triangles(late: Late, pairs: Tensor) -> tuple[Tensor, Tensor]:
+    def late_triangles(late: Late, pairs: Tensor, inner: bool = False) -> tuple[Tensor, Tensor]:
         """Needed triangles whose longest edge is one of some pairs.
 
-        Returns their corners, with the ends of the pair first, and the values.
+        Returns their corners, with the ends of the pair first, and the values. With
+        ``inner``, only points inside its ball rule out a triangle.
         """
         p, q = pairs.T.contiguous()
+        clear, points = margin(late.d), late.points.T.contiguous()
         cut = min(late.cutoff * late.scale ** 2 * (1 + late.margin), 1e18)
-        options = dict(SIZE=shared._SIZE, num_warps=1)
-        exact = late.points.T.contiguous(), p.new_tensor(
-            [late.cutoff, 1 - _MARGIN], dtype=torch.float64)
+        limits = p.new_tensor([late.cutoff, 1 - clear], dtype=torch.float64)
+        options = dict(INNER=inner, SIZE=shared._SIZE, num_warps=1, enable_fp_fusion=False)
         out = emit(lambda *out: len(p) and late_kernels.late_triangles[(len(p),)](
-            late.x, exact[0], *late.blocks(), p, q, *out, *late.sizes(), cut, exact[1],
-            late.error, late.margin, K=4, enable_fp_fusion=False, **options),
-            2, p.device, most=shared.MOST_TRIANGLES)
+            late.x, points, *late.blocks(), p, q, *out, *late.sizes(), cut, limits, late.error,
+            late.margin, K=4, **options), 2, p.device, most=shared.MOST_TRIANGLES)
         pair, r = out.T.contiguous()
         p, q = p[pair.long()], q[pair.long()]
-        sides = [(p, q), (p, r), (q, r)]
-        square = [pair_squares(late.points, *ends) for ends in sides]
-        key = [late.keys(*ends) for ends in sides]
-        ball = _ball_values(*square)
-        keep = (ball < late.cutoff) & (square[1] + square[2] >= square[0] * (1 - _MARGIN))
-        for side in (1, 2):
-            # Keys break ties, so each triangle comes from exactly one longest edge.
-            keep &= (square[side] < square[0]) | (
-                (square[side] == square[0]) & (key[side] < key[0]))
-        corners, ball = torch.stack((p, q, r), 1)[keep], ball[keep]
-        if len(ball):
-            p, q, r = corners.T.contiguous()
-            covered = torch.empty_like(p)
+        ball = _ball_values(*(pair_squares(late.points, *ends)
+                              for ends in ((p, q), (p, r), (q, r))))
+        covered = torch.zeros_like(p)
+        if len(p):
             late_kernels.redundant[(len(p),)](
-                late.x, *late.blocks(), p, q, r, covered, *late.sizes(), late.error,
-                late.margin, **options)
-            corners, ball = corners[covered == 0], ball[covered == 0]
-        return corners, ball
+                late.x, points if inner else late.x, *late.blocks(), p, q, r, covered,
+                *late.sizes(), late.margin, 16 * clear, **options)
+        left = covered == 0
+        if inner:
+            # Faces with an inner point have smaller balls, but may be rounded up to the cutoff.
+            left |= ball >= late.cutoff * (1 - clear)
+        return torch.stack((p, q, r), 1)[left], ball[left]
+
+    @staticmethod
+    def critical_triangles(late: Late, pairs: Tensor) -> tuple[Tensor, Tensor]:
+        """Those that may end an H1 class or start an H2 class.
+
+        Three earlier triangles with the same boundary only show that a triangle ends no class.
+        Together with it, they are the boundary of a tetrahedron, which may be an H2 birth.
+        """
+        return Cech.late_triangles(late, pairs, inner=True)
 
 
 @torch.no_grad()
@@ -227,7 +236,8 @@ def cech_persistence(
     points : (n, d) array-like
         Point cloud coordinates. NumPy arrays are moved to CUDA.
     max_radius : float
-        Maximum radius (strict < inequality). Default: no limit.
+        Maximum radius (strict < inequality). Default: no limit. Large
+        clouds with more than 64 coordinates need one.
     max_dim : int
         0 (H0 only) or 1 (H0 + H1). Default 1.
 
@@ -252,7 +262,7 @@ def cech_persistence(
         raise ValueError(f"max_dim must be 0 or 1, got {max_dim}")
     points = _as_points(points)
     if not points.is_cuda:
-        raise RuntimeError("cech_persistence requires CUDA")
+        raise RuntimeError("cech_persistence requires CUDA, please move the points there")
     # Repeated points meet at radius 0, also if this square underflows.
     radius = float(max_radius)
     cutoff = max(4 * radius * radius, 5e-324) if radius else 0.0

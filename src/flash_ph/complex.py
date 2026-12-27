@@ -45,10 +45,9 @@ class RipsComplex:
         homology_coeff_field : int
             Must be 2 (Z/2Z). Kept for GUDHI API compatibility.
         backend : str
-            CUDA diagram backend for H1 or H1 + H2. Use ``'gpu'`` for
-            sparse GPU reduction, ``'giotto'`` for edge collapse and
-            giotto-ph, or ``'auto'`` (default) for critical triangles
-            with H1 alone and giotto-ph with H1 + H2.
+            How to compute diagrams on CUDA. ``'auto'`` (default) searches
+            edge links for H1 alone. ``'giotto'``, and ``'auto'`` for H1 + H2,
+            use edge collapse and giotto-ph, and ``'gpu'`` sparse GPU reduction.
 
         Returns None (GUDHI convention).
         """

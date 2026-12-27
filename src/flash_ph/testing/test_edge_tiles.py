@@ -188,10 +188,10 @@ def test_total_count_uses_int64(monkeypatch):
     size = torch.full((2 ** 20 + 1,), 1024, dtype=torch.int32)
     tiles = edges.Tiles(size, size, size, size, size)
     monkeypatch.setattr(edges, "_mark", lambda launch, i, j: tiles)
-    with pytest.raises(OverflowError, match="adjacency offsets"):
+    with pytest.raises(OverflowError, match="neighbour lists"):
         edges.edge_list(torch.zeros(2, 1), 1.)
     tiles = edges.Tiles(*[torch.cat((size, size))] * 5)
-    with pytest.raises(OverflowError, match="edge offsets"):
+    with pytest.raises(OverflowError, match="Edge offsets"):
         edges.tile_pairs(tiles)
 
 
@@ -248,12 +248,30 @@ def test_lengths_of_strided_lists():
 
 
 @cuda
+def test_spatial_order_with_distant_and_dense_parts():
+    """Points that follow each other are close in every part, whatever its scale."""
+    x = torch.rand(20_000, 3, device="cuda", generator=torch.Generator("cuda").manual_seed(0))
+    x[:5000] *= 1e-5
+    x[5000:10_000] = 1e4 + 100 * x[5000:10_000]
+    x[-1] = 1e9
+    order = edges.spatial_order(x)
+    assert torch.equal(order.sort().values, torch.arange(len(x), device="cuda"))
+    step = x[order].double().diff(dim=0).norm(dim=1)
+    part = (order < 5000).long() + 2 * ((order >= 5000) & (order < 10_000))
+    for k, size in ((0, 1), (1, 1e-5), (2, 100)):
+        inside = step[(part[1:] == k) & (part[:-1] == k)]
+        assert len(inside) > 4900 and inside.median() < .1 * size
+    # Points that agree do not need to be separated.
+    assert len(edges.spatial_order(x[:1].expand(100, 3))) == 100
+
+
+@cuda
 def test_too_many_edges_are_an_error_before_all_tiles_are_marked(monkeypatch):
     marks = []
     mark = edges._mark
     monkeypatch.setattr(edges, "_mark", lambda *a: marks.append(1) or mark(*a))
     x = torch.rand(200_000, 2, device="cuda")
-    with pytest.raises(OverflowError, match="adjacency offsets"):
+    with pytest.raises(OverflowError, match="neighbour lists"):
         edges.edge_list(x, INF)
     # Blocks first, then two of about twenty parts.
     assert len(marks) <= 3

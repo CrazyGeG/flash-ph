@@ -98,11 +98,12 @@ def tile_pairs(TI, TJ, BITS, START, OUT_I, OUT_J):
 
 
 @triton.jit
-def pair_lengths(X, I, J, OUT, CUTOFF, count, d, BLOCK: tl.constexpr):
+def pair_lengths(X, I, J, OUT, CUTOFF, count, d, BLOCK: tl.constexpr, SQUARES: tl.constexpr):
     """Reference lengths of listed pairs, or -1 for those not below the cutoff.
 
     Squares are rounded and added in float64 in the order of the coordinates.
     The CPU path does the same, so this needs ``enable_fp_fusion=False``.
+    With SQUARES, OUT gets the float64 sums instead, infinite from the cutoff on.
     """
     index = tl.program_id(0) * BLOCK + tl.arange(0, BLOCK)
     on = index < count
@@ -113,26 +114,11 @@ def pair_lengths(X, I, J, OUT, CUTOFF, count, d, BLOCK: tl.constexpr):
         delta = (tl.load(X + i + k, on, 0.0).to(tl.float64)
                  - tl.load(X + j + k, on, 0.0).to(tl.float64))
         total += delta * delta
-    length = tl.sqrt(total)
-    tl.store(OUT + index, tl.where(length < tl.load(CUTOFF), length.to(tl.float32), -1.0), on)
-
-
-@triton.jit
-def pair_squares(X, I, J, OUT, CUTOFF, count, d, BLOCK: tl.constexpr):
-    """Squared lengths of listed pairs in float64, infinite from the cutoff on.
-
-    The sums are those of ``pair_lengths``, with the same options.
-    """
-    index = tl.program_id(0) * BLOCK + tl.arange(0, BLOCK)
-    on = index < count
-    i = tl.load(I + index, on, 0).to(tl.int64) * d
-    j = tl.load(J + index, on, 0).to(tl.int64) * d
-    total = tl.zeros([BLOCK], tl.float64)
-    for k in range(d):
-        delta = (tl.load(X + i + k, on, 0.0).to(tl.float64)
-                 - tl.load(X + j + k, on, 0.0).to(tl.float64))
-        total += delta * delta
-    tl.store(OUT + index, tl.where(total < tl.load(CUTOFF), total, float("inf")), on)
+    if SQUARES:
+        tl.store(OUT + index, tl.where(total < tl.load(CUTOFF), total, float("inf")), on)
+    else:
+        length = tl.sqrt(total)
+        tl.store(OUT + index, tl.where(length < tl.load(CUTOFF), length.to(tl.float32), -1.0), on)
 
 
 @triton.jit
@@ -379,3 +365,22 @@ def orient(EDGES, I, J, RANK, SLOT, EARLIER, ROWS, count, BLOCK: tl.constexpr):
     tl.store(out + 1, tl.where(swap, j, i), on)
     tl.store(out + 2, tl.where(swap, i, j), on)
     tl.store(out + 3, tl.minimum(size_i, size_j), on)
+
+
+@triton.jit
+def append_rows(ROWS, COUNT, CAPACITY, NEAR_RANK, start, stop, steps, keep, e, a, b):
+    """Append rows (rank, a, b, size) like those of ``orient`` for the edges ab in ``keep``.
+
+    The lists of a start at ``start``. COUNT also counts rows beyond CAPACITY.
+    """
+    one = keep.to(tl.int64)
+    found = tl.sum(one, 0)
+    if found > 0:
+        slot = tl.atomic_add(COUNT, found) + tl.cumsum(one, 0) - 1
+        size = lower_bound(NEAR_RANK, tl.where(keep, start, 0),
+                           tl.where(keep, stop, 0), e, steps) - start
+        keep = keep & (slot < CAPACITY)
+        tl.store(ROWS + 4 * slot, e, keep)
+        tl.store(ROWS + 4 * slot + 1, a, keep)
+        tl.store(ROWS + 4 * slot + 2, b, keep)
+        tl.store(ROWS + 4 * slot + 3, size.to(tl.int32), keep)

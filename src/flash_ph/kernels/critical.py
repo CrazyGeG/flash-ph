@@ -9,7 +9,7 @@ import triton
 import triton.language as tl
 
 from flash_ph.kernels.late import least
-from flash_ph.kernels.tiles import locate, lower_bound
+from flash_ph.kernels.tiles import append_rows, locate, lower_bound
 
 # The rank of a pair that is no edge.
 _NONE = tl.constexpr(2 ** 31 - 1)
@@ -54,14 +54,13 @@ def _products(X, a, x, on, b, y, use, n, d):
 @triton.jit
 def central_links(
     X, NEAR, NEAR_RANK, TABLE, SIDES, PTR, NBR, RANK, blocks, steps,
-    FACES, LEFT, COUNT, CAPACITY, n, d, begin, end, margin, short,
-    BY_RANK: tl.constexpr, LOOKUP: tl.constexpr,
+    FACES, LEFT, COUNT, CAPACITY, n, d, end, margin, short, LOOKUP: tl.constexpr,
 ):
     """Settle most links from coordinates, one point a per program.
 
     Takes 32 edges ab with b > a at a time, and 32 neighbours x of a. The edges
     share the coordinates of all x, so that they stay in registers. All such b
-    follow each other in the list by index, those of few ranks in the other one.
+    follow each other in the list by index.
 
     A float32 comparison is certain if it is off by more than ``margin`` times
     |ab|^2 / 2. Edges with |ab|^2 / 2 below ``short`` are left open. A link without
@@ -75,21 +74,12 @@ def central_links(
     start = tl.load(PTR + a).to(tl.int64)
     stop = tl.load(PTR + a + 1).to(tl.int64)
     lane = tl.arange(0, 32)
-    if BY_RANK:
-        at = lower_bound(NEAR_RANK, start, stop, begin, steps)
-        until = lower_bound(NEAR_RANK, start, stop, end, steps)
-    else:
-        at = lower_bound(NBR, start, stop, a, steps)
-        until = stop
-    while at < until:
-        on = at + lane < until
-        if BY_RANK:
-            e = tl.load(NEAR_RANK + at + lane, on, -1)
-            b = tl.load(NEAR + at + lane, on, 0)
-        else:
-            e = tl.load(RANK + at + lane, on, -1)
-            b = tl.load(NBR + at + lane, on, 0)
-        mine = (e >= begin) & (e < end) & (b > a)
+    at = lower_bound(NBR, start, stop, a, steps)
+    while at < stop:
+        on = at + lane < stop
+        e = tl.load(RANK + at + lane, on, -1)
+        b = tl.load(NBR + at + lane, on, 0)
+        mine = (e >= 0) & (e < end) & (b > a)
         last = tl.max(tl.where(mine, e, -1), 0)
         if last >= 0:
             half = _squares(X, a, b, mine, n, d)
@@ -143,18 +133,7 @@ def central_links(
             out = FACES + 2 * e.to(tl.int64)
             tl.store(out, face, mine & ~left)
             tl.store(out + 1, tl.where(done, other, -1), mine & ~left)
-            one = left.to(tl.int64)
-            found = tl.sum(one, 0)
-            if found > 0:
-                slot = tl.atomic_add(COUNT, found) + tl.cumsum(one, 0) - 1
-                size = lower_bound(NEAR_RANK, tl.where(left, start, 0),
-                                   tl.where(left, stop, 0), e, steps) - start
-                size = size.to(tl.int32)
-                left = left & (slot < CAPACITY)
-                tl.store(LEFT + 4 * slot, e, left)
-                tl.store(LEFT + 4 * slot + 1, a, left)
-                tl.store(LEFT + 4 * slot + 2, b, left)
-                tl.store(LEFT + 4 * slot + 3, size, left)
+            append_rows(LEFT, COUNT, CAPACITY, NEAR_RANK, start, stop, steps, left, e, a, b)
         at += 32
 
 

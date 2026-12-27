@@ -46,7 +46,9 @@ CLOUDS = ["normal", "uniform", "grid", "near-grid", "sphere", "scales", "cluster
 
 def _below(kind, square, r):
     """Whether edges of these squared lengths have a radius below r, as documented."""
-    return np.sqrt(square) < 2 * r if kind == "rips" else square < 4 * r * r
+    # Repeated points meet at any positive radius, even if its square is zero.
+    below = np.sqrt(square) < 2 * r if kind == "rips" else square < 4 * r * r
+    return below | (square == 0) & (r > 0)
 
 
 def _reduced(kind, n, edges, square, triangles, value):

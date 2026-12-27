@@ -126,7 +126,7 @@ def _prepare_rips_points(points, max_dim):
     if max_dim == 2 and points.shape[0] >= (1 << _VERTEX_PACK_BITS):
         raise ValueError(
             f"H2 requires n < {1 << _VERTEX_PACK_BITS} (16-bit vertex packing), "
-            f"got n={points.shape[0]}. Use max_dim=1 or reduce n."
+            f"got n={points.shape[0]}. Use max_dim=1 or fewer points."
         )
     return points
 
@@ -163,8 +163,9 @@ def rips_persistence(
         (auto-converted to CUDA tensor) or PyTorch tensors.
         CUDA recommended for speed.
     max_edge_length : float
-        Maximum edge length (strict < inequality).
-        Must keep the graph sparse for efficiency.
+        Maximum edge length (strict < inequality), or ``math.inf``. Automatic
+        diagrams on CUDA are often fast without a cutoff, up to 64 coordinates.
+        H2 and all other backends need a sparse graph.
     max_dim : int
         0 (H0 only), 1 (H0 + H1), or 2 (H0 + H1 + H2). Default 1.
         H2 uses 16-bit vertex packing internally, requiring n < 65536.
@@ -220,10 +221,7 @@ def rips_persistence(
         from flash_ph.rips_h1 import rips_h1
 
         with torch.cuda.device(device):
-            try:
-                return rips_h1(points, max_edge_length, max_dim)
-            except torch.cuda.OutOfMemoryError as error:
-                raise MemoryError("Rips diagrams need more memory, please set a cutoff") from error
+            return rips_h1(points, max_edge_length, max_dim)
 
     if max_dim == 0:
         edge_i, edge_j, dist = sorted_edges(points, max_edge_length)

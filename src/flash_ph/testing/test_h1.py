@@ -137,6 +137,73 @@ def test_distant_points_do_not_need_all_pairs(monkeypatch, kind):
     assert same(persistence(kind, far), expected)
 
 
+@pytest.mark.parametrize("far", [1e4, 1e7, 1e10])
+def test_parts_at_a_very_large_distance(monkeypatch, kind, far):
+    """A square far away, whose class is as large as the cloud or much larger."""
+    x = cloud("uniform", 700, 2, 1)
+    square = x.new_tensor([[0, 0], [1, 0], [0, 1], [1, 1]]) * 2. ** round(math.log2(far) - 13)
+    x = torch.cat((x, square + x.new_tensor([far, 0])))
+    expected = in_one_graph(monkeypatch, kind, x)
+    assert float(expected[1].diff(dim=1).max()) > .1 * float(square.max())
+    graphs = record_graphs(monkeypatch)
+    start_small(monkeypatch)
+    always_scan(monkeypatch)
+    assert same(persistence(kind, x), expected)
+    assert graphs[-1][1] < 1
+
+
+def test_uneven_density(monkeypatch, kind):
+    """Most points have no neighbours in the first graph, which only has edges in a small cube."""
+    x = cloud("uniform", 4000, 3, 1)
+    x[:900] = .5 + 1e-3 * x[:900]
+    expected = in_one_graph(monkeypatch, kind, x)
+    graphs = record_graphs(monkeypatch)
+    assert same(persistence(kind, x), expected)
+    assert graphs[0][1] < 1e-6 and graphs[-1][2] < 1_500_000
+
+
+def test_cutoffs_beyond_all_values(monkeypatch, kind):
+    x = cloud("uniform", 2500, 2, 3)
+    expected = persistence(kind, x)
+    graphs = record_graphs(monkeypatch)
+    for r in (3., 1e13, 1e30, 1e200):
+        assert same(persistence(kind, x, r), expected)
+    assert all(limit < .1 for _, limit, _ in graphs)
+
+
+@pytest.mark.parametrize("d", [64, 65])
+def test_most_coordinates_of_a_scan(monkeypatch, kind, d):
+    """With more than 64, there is only one graph, and results are the same."""
+    x = cloud("circle", 600, 2, 5) @ cloud("normal", 2, d, 0)
+    expected = in_one_graph(monkeypatch, kind, x)
+    graphs = record_graphs(monkeypatch)
+    start_small(monkeypatch)
+    assert same(persistence(kind, x), expected)
+    assert (graphs[0][1] < INF) == (d == 64)
+
+
+def test_scans_that_give_up(monkeypatch, kind):
+    """Too many parts of a link, or too many triangles, lead to a larger graph."""
+    x = cloud("circle", 600, 2, 2)
+    expected = in_one_graph(monkeypatch, kind, x)
+    start_small(monkeypatch)
+    monkeypatch.setattr("flash_ph.rips_h1._MARKED", 1)
+    monkeypatch.setattr(late, "MOST_TRIANGLES", 1)
+    monkeypatch.setattr(late.emit, "__defaults__", (1, *late.emit.__defaults__[1:]))
+    found, beyond = [], h1._beyond
+    monkeypatch.setattr(h1, "_beyond", lambda *a: found.append(beyond(*a)) or found[-1])
+    assert same(persistence(kind, x), expected)
+    assert None in found
+
+
+def test_out_of_memory(monkeypatch, kind):
+    def full(*args):
+        raise torch.cuda.OutOfMemoryError
+    monkeypatch.setattr(h1, "_first_limit", full)
+    with pytest.raises(MemoryError, match="smaller cutoff"):
+        persistence(kind, cloud("normal", 50, 2, 0))
+
+
 def test_loops_that_die_late(monkeypatch, kind):
     """A long loop without outliers."""
     x = cloud("circle", 800, 2, 2)
@@ -188,7 +255,7 @@ def test_limited_memory(monkeypatch, kind):
     assert same(persistence(kind, x), expected)
     assert max(size for _, _, size in graphs) <= 60_000
     monkeypatch.setattr(h1, "_beyond", lambda *a: None)
-    with pytest.raises(MemoryError, match="set a cutoff"):
+    with pytest.raises(MemoryError, match="smaller cutoff"):
         persistence(kind, x)
 
 
@@ -207,12 +274,25 @@ def test_scans_in_parts(monkeypatch, kind):
         assert len(parts) == 1 if rows == 1 << 26 else len(parts) > 3
 
 
+def test_empty_part_of_a_scan(monkeypatch, kind):
+    """Every other point is in the middle of a circle. That half of the rows has no late pair."""
+    angle = torch.arange(16) * math.pi / 8
+    x = torch.zeros(33, 2)
+    x[::2, 0] = torch.linspace(-.01, .01, 17)
+    x[1::2] = torch.stack((angle.cos(), angle.sin()), 1)
+    expected = in_one_graph(monkeypatch, kind, x.cuda())
+    start_with(monkeypatch, .9)
+    always_scan(monkeypatch)
+    monkeypatch.setattr(late, "_ROWS", 32)
+    assert same(persistence(kind, x.cuda()), expected)
+
+
 def test_boundaries_in_parts(monkeypatch, kind):
     x = cloud("uniform", 400, 5, 5)
     expected = persistence(kind, x)
     parts, flow = [], h1._flow
-    monkeypatch.setattr(h1, "_SLOTS", ())
-    monkeypatch.setattr(h1, "_MAX_ENTRIES", 2000)
+    monkeypatch.setattr(h1, "_SLOTS", 4)
+    monkeypatch.setattr(h1, "_MAX_ENTRIES", 200)
     monkeypatch.setattr(h1, "_flow", lambda *a: parts.append(len(a[1])) or flow(*a))
     assert same(persistence(kind, x), expected)
     assert len(parts) > 3 and min(parts) < max(parts)
@@ -318,10 +398,11 @@ def test_h0_alone(monkeypatch, kind):
 
 
 @pytest.mark.parametrize("owner", [False, True])
-@pytest.mark.parametrize("name", ["normal", "grid", "sphere", "near-grid", "clusters", "torus"])
+@pytest.mark.parametrize("name", ["normal", "grid", "sphere", "near-grid", "clusters", "torus",
+                                  "scales"])
 def test_open_pairs(kind, name, owner):
     """Pairs that near neighbours settle have a witness, or no needed triangle."""
-    rules = KINDS[kind]
+    rules, settled = KINDS[kind], 0
     for d in (2, 4):
         x = cloud(name, 500, d, d).unique(dim=0)
         x = x[edges.spatial_order(x)].contiguous()
@@ -336,12 +417,19 @@ def test_open_pairs(kind, name, owner):
         every = every[(length >= limit) & (length < search.cutoff)]
         assert owner or len(pairs) < .8 * len(every)
         if owner:
-            needed = [rules.late_triangles(search, some)[0] for some in (pairs, every)]
-            needed = [search.keys(*c.T[:2]) * len(x) + c[:, 2] for c in needed]
-            assert torch.equal(needed[0].sort().values, needed[1].sort().values)
+            # The rule of ALGORITHM.md, Section 3.2, for the best of all points.
+            gone = every[~torch.isin(search.keys(*every.T), search.keys(*pairs.T))][::5]
+            settled += len(gone)
+            L = pair_squares(x, *gone.T)[:, None]
+            a, b = (torch.cdist(x[end].double(), x.double()).square() / L for end in gone.long().T)
+            depth, wide = (1 - a - b) / 2, (search.cutoff / L - 1).clamp_max(1 / 3)
+            off = 0.25 - depth - (a - b).square() / 4
+            wide = 3 if kind == "rips" else wide
+            assert ((depth > 0) & (depth.square() > wide * off)).any(1).all()
         else:
             critical = every[search.witnesses(every, stop=True) < 0]
             assert torch.isin(search.keys(*critical.T), search.keys(*pairs.T)).all()
+    assert settled > 20 or not owner
 
 
 @pytest.mark.parametrize("name", ["normal", "near-grid", "grid", "clusters", "circle", "scales"])
@@ -390,7 +478,7 @@ def test_boundaries_match_their_definition(monkeypatch):
         triangles = torch.randint(E, (T, 3), generator=rng, dtype=torch.int32)
         expected = sorted(t << 32 | e for t, (a, b, c) in enumerate(triangles.tolist())
                           for e in value[a] ^ value[b] ^ value[c])
-        for slots, most in (((8, 32), 1 << 27), ((), 1 << 27), ((), 20 * T)):
+        for slots, most in ((32, 1 << 27), (4, 1 << 27), (4, 20 * T)):
             monkeypatch.setattr(h1, "_SLOTS", slots)
             monkeypatch.setattr(h1, "_MAX_ENTRIES", most)
             found = h1.boundaries(faces.cuda(), triangles.cuda())

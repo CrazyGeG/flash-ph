@@ -76,6 +76,21 @@ def _tetrahedron(square, last):
     return max(last, scale * (2 * (a * p + b * q + c * s) / det))
 
 
+def _balls(a, b, c):
+    """Squared diameters of the smallest balls around triangles, rounded once."""
+    # More digits than float64 has decide most of them, and rational numbers the others.
+    x, y, z = (v.astype(np.longdouble) for v in (a, b, c))
+    t = (y - z) + x
+    with np.errstate(all="ignore"):
+        value = np.where(t > 0, z + z * t * t / (4 * x * y - t * t), z)
+    low, high = (np.fmax((value * (1 + s)).astype(np.float64), c) for s in (-1e-18, 1e-18))
+    for k in np.flatnonzero(low != high):
+        x, y, z = (Fraction(float(v[k])) for v in (a, b, c))
+        t = x + y - z
+        high[k] = float(z + z * t * t / (4 * x * y - t * t)) if t > 0 else c[k]
+    return high
+
+
 def _reduced(kind, n, edges, square, triangles, value, max_dim, r):
     """Bars by dimension. Edges and triangles are sorted, triangles are rows of edges."""
     unit = (lambda v: float(np.float32(math.sqrt(v)))) if kind == "rips" else (
@@ -166,11 +181,7 @@ def full_complex(kind: str, x: torch.Tensor, r: float = INF, max_dim: int = 1):
     triangles = triangles[(triangles >= 0).all(1)]
     low, middle, value = np.sort(square[i, j][triangles], axis=1).T
     if kind == "cech":
-        # Squared diameters of the smallest balls.
-        t = (middle - value) + low
-        with np.errstate(all="ignore"):
-            ball = 4 * low * middle * value / (4 * low * middle - t * t)
-        value = np.where(t > 0, np.fmax(ball, value), value)
+        value = _balls(low, middle, value)
         keep = _below(kind, value, r)
         triangles, value = triangles[keep], value[keep]
     order = np.argsort(value, kind="stable")

@@ -1,4 +1,7 @@
 """Contracts shared by the diagram backends, simplex queries and wrapper."""
+import subprocess
+import sys
+
 import numpy as np
 import pytest
 import torch
@@ -35,6 +38,26 @@ def test_threshold_rejects_nan_percentile():
 def test_invalid_backend_before_dispatch(n, dim):
     with pytest.raises(ValueError, match="backend"):
         rips_persistence(torch.zeros(n, 2), 1.0, max_dim=dim, backend="gup")
+
+
+def test_numpy_arrays_of_any_layout():
+    x = np.random.default_rng(0).random((20, 2))
+    expected = rips_persistence(x, 2.)
+    for y in (x[::-1], x.astype(">f8"), x.astype(np.longdouble), np.asfortranarray(x)):
+        for a, b in zip(rips_persistence(y, 2.), expected):
+            assert torch.equal(a, b)
+    for y in (x.astype(complex), x.astype(object), x.astype(str)):
+        with pytest.raises(ValueError, match="real"):
+            rips_persistence(y, 2.)
+
+
+def test_cpu_without_triton():
+    """CPU versions of PyTorch come without it."""
+    code = ("import sys; sys.modules['triton'] = None; import flash_ph, torch; "
+            "x = torch.rand(30, 2); r = flash_ph.enclosing_radius(x); "
+            "print([len(d) for d in flash_ph.rips_persistence(x, 2., 2)])")
+    done = subprocess.run([sys.executable, "-c", code], capture_output=True, text=True)
+    assert done.returncode == 0 and done.stdout.startswith("[30, "), done.stderr
 
 
 def test_wrapper_survives_failed_recomputation():

@@ -20,8 +20,10 @@ _WIDTHS = (32, 64, 128, 256, 512, 1024, 2048, 4096, 8192, 16384, 32768)
 # Longest neighbour lists for each kernel that sorts them.
 _ROWS = (64, 128, 256, 512, 1024, 2048, 4096)
 # Up to this many blocks of 32 points, a table with an entry for any two of them
-# replaces binary searches. That is 1 GiB for 524,288 points.
+# replaces binary searches. That is 1 GiB for 524,288 points. It has at most so many entries
+# per edge, which is about the memory of everything else.
 _TABLE_BLOCKS = 1 << 14
+_TABLE_SHARE = 32
 # Coordinates help to search links up to this dimension, and from so many edges on.
 _AXES = 4
 _AXES_EDGES = 1 << 20
@@ -79,6 +81,10 @@ class Graph(NamedTuple):
                 at.contiguous(), self.i, self.j, self.order, self.slot, self.earlier, out, len(at),
                 BLOCK=256)
         return out
+
+    def shorter(self, rows: Tensor) -> Tensor:
+        """The same rows, from the better end in graphs with lists that are too long."""
+        return self.rows(self.place[rows[:, 0].long()]) if self.degree > _WIDTHS[-1] else rows
 
     def axes(self) -> tuple[Tensor, float, float] | None:
         """Coordinates for float32 tests of links, if they are faster than lists.
@@ -163,7 +169,8 @@ def build(
     if len(start):
         kernels.neighbours[(len(start),)](
             tiles.i, tiles.j, tiles.bits, start, offset, ptr, order, vertex, rank, slot)
-    table = torch.full((blocks ** 2 if E and blocks <= _TABLE_BLOCKS else 0,), -1,
+    entries = blocks ** 2 if blocks <= _TABLE_BLOCKS else 0
+    table = torch.full((entries if entries <= _TABLE_SHARE * E else 0,), -1,
                        dtype=torch.int32, device=device)
     sides = torch.empty(64 * len(start) if len(table) else 0, dtype=torch.int64, device=device)
     if len(sides):

@@ -1,6 +1,7 @@
 """H0 and H1 of Rips and Čech filtrations: the steps that both share."""
 import math
 
+import numpy as np
 import pytest
 import torch
 
@@ -20,8 +21,8 @@ def kind(request):
     return request.param
 
 
-def persistence(kind, x, r=INF):
-    return rips_persistence(x, 2 * r) if kind == "rips" else cech_persistence(x, r)
+def persistence(kind, x, r=INF, dim=1):
+    return rips_persistence(x, 2 * r, dim) if kind == "rips" else cech_persistence(x, r, dim)
 
 
 def radius(x, share):
@@ -135,6 +136,55 @@ def test_distant_points_do_not_need_all_pairs(monkeypatch, kind):
     if kind == "cech":
         assert expected[1][-1, 0] > 180
     assert same(persistence(kind, far), expected)
+
+
+@pytest.mark.parametrize("dim", [0, 1, 2])
+@pytest.mark.parametrize("far, left", [
+    ({3: 100}, (19, 20)), ({0: 2. ** 42}, (19, 19)), ({7: 2. ** 85}, (19, 19)),
+    ({1: 1e4, 0: 1e14, 9: 1e30}, (17, 18))])
+def test_points_that_only_join(monkeypatch, kind, far, left, dim):
+    """Points far away are left out. Čech simplices with them must have the same radius."""
+    monkeypatch.setattr(h1, "_MOST_FAR", 4)
+    x, sizes = cloud("normal", 20, 3, 5), []
+    for k, distance in far.items():
+        x[k] = distance * x.new_tensor([1, -.5, .25])
+    x = torch.cat((x, x[:3]))
+    monkeypatch.setattr(h1, "Late", lambda kind, points, cutoff:
+                        sizes.append(len(points)) or late.Late(kind, points, cutoff))
+    assert bars(persistence(kind, x, INF, dim)) == full_complex(kind, x, INF, max(dim, 1))[:dim + 1]
+    assert sizes == [left[kind == "cech"]]
+
+
+def test_one_distant_point_in_a_large_cloud(kind):
+    x = cloud("uniform", 5000, 3, 0)
+    core = persistence(kind, x[1:])
+    for distance in (2. ** 42, 1e30):
+        x[0] = distance
+        found = persistence(kind, x)
+        assert torch.equal(found[1], core[1]) and torch.equal(found[0][:-2], core[0][:-1])
+        assert found[0][-2, 1] == np.float32(distance * math.sqrt(3) / (1 if kind == "rips" else 2))
+
+
+def test_h0_from_the_shortest_pairs(monkeypatch, kind):
+    """If they connect all points, no search for later critical pairs is needed."""
+    searches, first = [], h1._first_limit
+    monkeypatch.setattr(h1, "_first_limit", lambda late: searches.append(late.n) or first(late))
+    for name, d, count in (("sphere", 70, 0), ("clusters", 3, 1)):
+        x = cloud(name, 3000, d, 0)
+        expected = rips_persistence(x.cpu(), INF, 0)[0]
+        found = persistence(kind, x, INF, 0)[0].cpu()
+        assert torch.equal(found * (2 if kind == "cech" else 1), expected)
+        assert len(searches) == count
+
+
+def test_centre_with_too_many_neighbours(monkeypatch, kind):
+    """The search of an edge may start at the end with the shorter list."""
+    x = cloud("sphere", 300, 30, 0)
+    x[0] = 0
+    r = .54
+    expected = persistence(kind, x, r)
+    monkeypatch.setattr(graph, "_WIDTHS", (32, 64))
+    assert same(persistence(kind, x, r), expected)
 
 
 @pytest.mark.parametrize("far", [1e4, 1e7, 1e10])

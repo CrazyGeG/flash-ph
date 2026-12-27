@@ -118,10 +118,15 @@ def _giotto_diagrams(
 # Public API
 # ---------------------------------------------------------------------------
 
-def _prepare_rips_points(points, max_dim, *, auto=False):
-    points = _as_points(points)
+def _validate_dim(max_dim) -> int:
     if max_dim not in (0, 1, 2):
         raise ValueError(f"max_dim must be 0, 1, or 2, got {max_dim}")
+    return int(max_dim)
+
+
+def _prepare_rips_points(points, max_dim, *, auto=False):
+    points = _as_points(points)
+    _validate_dim(max_dim)
     if max_dim == 2 and not (auto and points.is_cuda) and (
             points.shape[0] >= (1 << _VERTEX_PACK_BITS)):
         raise ValueError(
@@ -165,8 +170,7 @@ def rips_persistence(
     max_edge_length : float
         Maximum edge length (strict < inequality), or ``math.inf``. Automatic
         diagrams on CUDA are often fast without a cutoff, up to 64 coordinates.
-        With H2, outliers and distant clusters need one. All other
-        backends need a sparse graph.
+        With H2, distant clusters need one. All other backends need a sparse graph.
     max_dim : int
         0 (H0 only), 1 (H0 + H1), or 2 (H0 + H1 + H2). Default 1.
         H2 requires n < 65536 except with automatic diagrams on CUDA.
@@ -198,6 +202,7 @@ def rips_persistence(
         raise ValueError(f"backend must be one of {_VALID_BACKENDS}, got {backend!r}")
     max_edge_length = _validate_cutoff(max_edge_length)
     points = _prepare_rips_points(points, max_dim, auto=backend == "auto")
+    max_dim = int(max_dim)
     device = points.device
     n = points.shape[0]
 
@@ -247,6 +252,58 @@ def rips_persistence(
     else:
         diagrams = _rips_h1h2_giotto(filt, n, max_dim, max_edge_length, device)
     return [h0] + [_sort_diagram(diag) for diag in diagrams]
+
+
+@torch.no_grad()
+def cech_persistence(
+    points, max_radius: float = float("inf"), max_dim: int = 1,
+) -> list[Tensor]:
+    """Exact Čech persistent homology through H2 over Z/2 on CUDA.
+
+    A simplex enters at the radius of its minimum enclosing ball. This is the
+    filtration of the union of balls of that radius around the points.
+    Values are radii, so an edge enters at half its length. ``rips_persistence``
+    uses the full edge length instead.
+
+    Parameters
+    ----------
+    points : (n, d) array-like
+        Point cloud coordinates. NumPy arrays are moved to CUDA.
+    max_radius : float
+        Maximum radius (strict < inequality). Default: no limit. With H2, outliers
+        and distant clusters need one, and so do large clouds with more than 64
+        coordinates, except for H0.
+    max_dim : int
+        Highest dimension, 0, 1 or 2. Default 1.
+
+    Returns
+    -------
+    list[Tensor]
+        One diagram per dimension, each (K, 2) float32, sorted by (birth, death).
+        Classes alive at ``max_radius`` have death ``inf``. H1 and H2 bars whose
+        endpoints agree in float32 are omitted.
+
+    Notes
+    -----
+    The search uses neighbour lists of a graph, which take about 140 bytes per edge.
+    Without a radius, or with a large one, the shortest pairs usually suffice for H1.
+    H2 needs all pairs up to its last death, and lists of their common neighbours.
+
+    Squared lengths are float64 sums. Values that differ by less than their rounding
+    error may change their order, also with the cutoff.
+    """
+    radius = _validate_cutoff(max_radius, "max_radius")
+    max_dim = _validate_dim(max_dim)
+    points = _as_points(points)
+    if not points.is_cuda:
+        raise RuntimeError("cech_persistence requires CUDA, please move the points there")
+    from flash_ph.cech import Cech
+    from flash_ph.h1 import diagrams
+
+    # Repeated points meet at radius 0, also if this square underflows.
+    cutoff = max(4 * radius * radius, 5e-324) if radius else 0.0
+    with torch.cuda.device(points.device):
+        return diagrams(Cech, points, cutoff, max_dim)
 
 
 def _pair_filtration(points, max_edge_length, max_dim) -> RipsFiltration:

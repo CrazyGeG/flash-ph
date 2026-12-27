@@ -76,37 +76,54 @@ def _spread(axes: int, bits: int, device) -> Tensor:
 def spatial_order(points: Tensor) -> Tensor:
     """Permutation of the points along a Z-curve through their five widest axes.
 
-    Cells with many points get a finer curve of their own. They occur in very dense parts, and
-    everywhere if there is a distant point.
+    Cells with many points get a finer curve through the widest axes there. They occur in
+    very dense parts, and everywhere if there is a distant point.
     """
-    low, high = points.aminmax(dim=0)
-    width, axes = (high.double() - low).topk(min(5, points.shape[1]))
-    x, low, width = points[:, axes].double(), low[axes].double()[None], width[:1]
-    n, d = x.shape
-    bits = min(16, 62 // d)
-    spread = _spread(d, bits, points.device)
+    n, d = points.shape
+    size = min(5, d)
+    bits = min(16, 62 // size)
+    spread = _spread(size, bits, points.device)
     order = torch.arange(n, device=points.device)
-    cell = torch.zeros_like(order)
+    # The positions to sort, their cells, and the box of each cell.
+    at, cell, x = order.clone(), torch.zeros_like(order), points
+    low, high = (corner[None] for corner in points.aminmax(dim=0))
     for _ in range(4):
-        scale = ((1 << bits) - 1) / width.clamp_min(1e-300)
-        part = spread[((x - low[cell]) * scale[cell, None]).long()]
+        width, axes = (high.double() - low).topk(size, dim=1)
+        scale = ((1 << bits) - 1) / width[:, :1].clamp_min(1e-300)
+        y = x.gather(1, axes[cell]).double() - low.gather(1, axes)[cell]
+        part = spread[(y * scale[cell]).long()]
         key = part[:, 0]
-        for k in range(1, d):
+        for k in range(1, size):
             key = key | (part[:, k] << k)
         key, by = key.sort(stable=True)
         if len(low) > 1:
             cell, again = cell[by].sort(stable=True)
             key, by = key[again], by[again]
-        order = order[by]
+        order[at] = order[at[by]]
         new = (key.diff() != 0) | (cell.diff() != 0)
         cell = torch.cat((cell.new_zeros(1), new.cumsum(0)))
-        if not (cell[32:] == cell[:-32]).any():
+        many = cell[32:][cell[32:] == cell[:-32]]
+        if not len(many):
             break
-        x = x[by]
-        index, box = cell[:, None].expand(n, d), x.new_empty((int(cell[-1]) + 1, d))
-        low = box.scatter_reduce(0, index, x, "amin", include_self=False)
-        width = (box.scatter_reduce(0, index, x, "amax", include_self=False) - low).amax(1)
+        crowded = torch.zeros(int(cell[-1]) + 1, dtype=torch.bool, device=points.device)
+        crowded[many] = True
+        keep = crowded[cell]
+        at, cell = at[keep], (crowded.cumsum(0) - 1)[cell[keep]]
+        x = points[order[at]]
+        index, box = cell[:, None].expand_as(x), x.new_empty((int(cell[-1]) + 1, d))
+        low, high = (box.scatter_reduce(0, index, x, end, include_self=False)
+                     for end in ("amin", "amax"))
     return order
+
+
+def squared(cutoff: float) -> float:
+    """The least number whose root is not below the cutoff."""
+    square = cutoff * cutoff
+    while square and math.sqrt(square) >= cutoff:
+        square = math.nextafter(square, 0)
+    while math.sqrt(square) < cutoff:
+        square = math.nextafter(square, math.inf)
+    return square
 
 
 def _screen(cutoff: float, d: int) -> tuple[float, float]:
@@ -139,16 +156,16 @@ def screened(points: Tensor, cutoff: float) -> tuple[Tensor, float, float]:
 
 
 def near_tiles(
-    points: Tensor, cutoff: float, max_edges: int | None = None,
+    points: Tensor, limit: float, max_edges: int | None = None,
 ) -> tuple[Tiles, int, int]:
     """Tiles that mark all edges, the marked pairs, and those that may be no edges.
 
-    Float32 sums cannot decide pairs near the cutoff. If there are many, float64
-    sums do, so that they cannot outnumber the edges by far.
+    Edges have a squared length below ``limit`` in float64. Float32 sums cannot decide pairs
+    near it. If there are many, float64 sums do, so that they cannot outnumber the edges by far.
     """
     n, d = points.shape
     device = points.device
-    x, below, above = screened(points, cutoff)
+    x, below, above = screened(points, math.sqrt(limit))
     unclear = torch.zeros(1, dtype=torch.int64, device=device)
     blocks = triton.cdiv(n, 32)
 
@@ -166,14 +183,14 @@ def near_tiles(
         tiles = map(tile_pairs, _slabs(Tiles(*map(torch.cat, zip(*outer)))))
     else:
         tiles = [_upper(blocks, device)]
-    limit = torch.tensor([cutoff], dtype=torch.float64, device=device)
+    bound = torch.tensor([limit], dtype=torch.float64, device=device)
     parts, marked, unsure = [], 0, 0
     for i, j in tiles:
         part = mark(x, x, n, i, j, below, False)
         found = int(unclear)
         if found > _MAX_UNCLEAR:
             part = _mark(lambda grid, *tiles: kernels.exact_bits[grid](
-                points.contiguous(), *tiles, limit, n, d, enable_fp_fusion=False),
+                points.contiguous(), *tiles, bound, n, d, enable_fp_fusion=False),
                 part.i, part.j)
             unclear.fill_(unsure)
         else:
@@ -328,7 +345,7 @@ def edge_list(
         return i, i, points.new_empty(0)
     order = spatial_order(points) if uses_boxes(n) else None
     x = points if order is None else points[order]
-    tiles, marked, unclear = near_tiles(x, cutoff, max_edges)
+    tiles, marked, unclear = near_tiles(x, squared(cutoff), max_edges)
     i, j = tile_pairs(tiles)
     length = lengths(x, i, j, cutoff)
     if unclear:

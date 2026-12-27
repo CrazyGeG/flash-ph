@@ -22,7 +22,7 @@ import torch
 from torch import Tensor
 import triton
 
-from flash_ph.edges import free_bytes, lengths, pair_squares
+from flash_ph.edges import free_bytes, lengths, pair_squares, squared
 from flash_ph.graph import Graph
 from flash_ph.h1 import Search, diagrams
 from flash_ph.kernels import critical as kernels
@@ -161,7 +161,7 @@ def _settle_central(graph: Graph, faces: Tensor) -> Tensor | None:
         x, graph.near, graph.near_rank, *graph.lookup(), faces, left, count, len(left),
         n, d, end, margin, short, LOOKUP=len(graph.table) > 0, num_warps=1)
     found = int(count)
-    return left[:found] if found <= len(left) else None
+    return graph.shorter(left[:found]) if found <= len(left) else None
 
 
 class Rips:
@@ -289,16 +289,6 @@ def _connected(late: Late, p: Tensor, q: Tensor) -> bool:
                             left.repeat(len(part))).view(len(part), -1).any(0)
         seen, left = left[near], left[~near]
     return not len(left)
-
-
-def squared(cutoff: float) -> float:
-    """The least number whose root is not below the cutoff."""
-    square = cutoff * cutoff
-    while square and math.sqrt(square) >= cutoff:
-        square = math.nextafter(square, 0)
-    while math.sqrt(square) < cutoff:
-        square = math.nextafter(square, math.inf)
-    return square
 
 
 def rips_h1(points: Tensor, cutoff: float, max_dim: int = 1) -> list[Tensor]:

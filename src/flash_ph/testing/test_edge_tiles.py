@@ -101,7 +101,7 @@ def test_cutoffs_far_from_the_coordinates(device, monkeypatch, boxes, cutoff):
     x = torch.stack((x, x.roll(7)), 1)
     x[100:] = x[60:120].clone()
     _check(x, cutoff, device)
-    _, marked, unclear = edges.near_tiles(x.to(device), cutoff)
+    _, marked, unclear = edges.near_tiles(x.to(device), edges.squared(cutoff))
     assert unclear <= marked
     assert cutoff > 1 or marked < 160 * 159 // 4
 
@@ -150,9 +150,27 @@ def test_many_pairs_at_the_cutoff(device, monkeypatch, boxes, budget):
     x = torch.eye(20).repeat_interleave(21, 0)
     _check(x, math.sqrt(2), device)
     _check(x, math.nextafter(math.sqrt(2), 2), device)
-    tiles, marked, unclear = edges.near_tiles(x.to(device), math.sqrt(2))
+    tiles, marked, unclear = edges.near_tiles(x.to(device), 2.0)
     assert marked == int(tiles.size.sum()) == 20 * 21 * 10 + unclear
     assert unclear <= budget and (budget < 1 << 24 or unclear == 190 * 21 ** 2)
+
+
+@cuda
+def test_excluded_pairs_need_no_memory(monkeypatch):
+    """Only pairs whose rounded square is below that of the cutoff count as edges."""
+    from flash_ph import cech_persistence, h1, rips_persistence
+
+    x = torch.eye(8).repeat_interleave(4, 0)
+    x = torch.cat((x, torch.arange(4.).repeat(8)[:, None] * 2. ** -42), 1).cuda()
+    monkeypatch.setattr(edges, "_MAX_UNCLEAR", 0)
+    monkeypatch.setattr(h1, "_LARGE", 0)
+    monkeypatch.setattr(h1, "_room", lambda points: 64)
+    half = math.sqrt(2) / 2
+    for h0, _ in (rips_persistence(x, math.sqrt(2)), cech_persistence(x, math.nextafter(half, 0))):
+        assert int(h0[:, 1].isinf().sum()) == 8
+    # The square of this diameter is above 2, but not its root.
+    monkeypatch.setattr(h1, "_room", lambda points: 496)
+    assert int(cech_persistence(x, half)[0][:, 1].isinf().sum()) == 1
 
 
 @pytest.mark.parametrize("d", [1, 2, 7])
@@ -263,6 +281,17 @@ def test_spatial_order_with_distant_and_dense_parts():
         assert len(inside) > 4900 and inside.median() < .1 * size
     # Points that agree do not need to be separated.
     assert len(edges.spatial_order(x[:1].expand(100, 3))) == 100
+
+
+@cuda
+def test_spatial_order_with_axes_for_one_point():
+    """The widest axes of the whole cloud may be constant in nearly all of it."""
+    x = torch.zeros(20_000, 8, device="cuda")
+    x[:, :3] = torch.rand(20_000, 3, generator=torch.Generator().manual_seed(0))
+    x[-1, 3:] = 10
+    order = edges.spatial_order(x)
+    assert torch.equal(order.sort().values, torch.arange(len(x), device="cuda"))
+    assert x[order].diff(dim=0).norm(dim=1).median() < .06
 
 
 @cuda

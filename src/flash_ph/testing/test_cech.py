@@ -6,13 +6,10 @@ import math
 import numpy as np
 import pytest
 import torch
-import triton
-import triton.language as tl
 
 from flash_ph import cech, cech_persistence, edges, h1, rips_persistence
 from flash_ph.cech import Cech
 from flash_ph.edges import pair_squares
-from flash_ph.kernels.late import ball_value
 from flash_ph.late import Late
 from flash_ph.testing.reference import INF, bars, cloud, exact_complex, full_complex
 
@@ -213,24 +210,28 @@ def test_critical_triangles_have_no_inner_point(monkeypatch, name):
         assert needed or name == "grid"
 
 
-@triton.jit
-def _kernel_values(SIDES, OUT, n, BLOCK: tl.constexpr):
-    i = tl.program_id(0) * BLOCK + tl.arange(0, BLOCK)
-    on = i < n
-    a = tl.load(SIDES + n + i, on)
-    b = tl.load(SIDES + 2 * n + i, on)
-    tl.store(OUT + i, ball_value(tl.load(SIDES + i, on), a, b), on)
+def test_ball_values_are_rounded_once():
+    """Triangles with the same ball must agree, also with a tetrahedron on it."""
+    rng = np.random.default_rng(0)
+    circle = np.array([(3, 4), (4, 3), (0, 5), (5, 0), (-3, 4), (-4, 3), (0, -5), (3, -4)])
+    points = [scale * rng.random((3, d)).astype(np.float32)
+              for d in (2, 3, 5) for scale in (1, 1e-20, 1e15) for _ in range(300)]
+    points += [rng.integers(1, 9999) * circle[rng.choice(8, 3, replace=False)] for _ in range(500)]
+    sides = np.array([[((x[i].astype(float) - x[j]) ** 2).sum()
+                       for i, j in combinations(range(3), 2)] for x in points])
+    # Nearly right angles.
+    longest = 1 + rng.random(1000)
+    least = longest * rng.random(1000) / 2
+    other = longest - least * (1 - 10.0 ** rng.uniform(-14, 0, 1000))
+    sides = np.sort(np.concatenate((sides, np.stack((longest, other, least), 1))))[:, ::-1]
 
+    def exact(*sides):
+        c, b, a = map(Fraction, sides)
+        t = a + b - c
+        return float(c + c * t * t / (4 * a * b - t * t) if t > 0 else c)
 
-def test_ball_values_agree_in_every_digit():
-    """The kernels decide which balls are below the cutoff, and PyTorch computes their values."""
-    sides = torch.rand(3, 100_000, dtype=torch.float64, device="cuda").sort(0, descending=True).values
-    sides[1:, ::3] = sides[0, ::3] * (0.5 + 1e-9 * sides[1:, ::3])
-    sides[1, ::5] = sides[0, ::5]
-    out = torch.empty_like(sides[0])
-    _kernel_values[(triton.cdiv(len(out), 128),)](
-        sides.contiguous(), out, len(out), BLOCK=128, enable_fp_fusion=False)
-    assert torch.equal(out, cech._ball_values(*sides))
+    found = cech._ball_values(*torch.from_numpy(sides.T.copy()).cuda())
+    assert found.tolist() == [exact(*row) for row in sides.tolist()]
 
 
 def _far(count, step):

@@ -140,6 +140,22 @@ def test_threshold_helpers_at_extreme_scales(device, scale):
     assert auto_threshold(x, k=1, percentile=100) == 2 * scale
 
 
+@every_device
+def test_enclosing_radius_bounds_all_deaths(device):
+    """The next cutoff above it includes the death of the last class."""
+    clouds = [SQUARE] + [torch.randn(40, d, generator=torch.Generator().manual_seed(d))
+                         for d in range(1, 30)]
+    for x in clouds:
+        r = enclosing_radius(x.to(device))
+        length = (x[:, None].double() - x.double()).square().sum(2).sqrt()
+        assert abs(r - float(length.amax(1).min())) <= 1e-14 * r
+        h0, h1 = rips_persistence(x.to(device), math.nextafter(r, INF))
+        assert int(h0[:, 1].isinf().sum()) == 1 and h1.isfinite().all()
+    # Only the double of a distance can be represented here.
+    x = torch.tensor([[-3e38], [3e38]], device=device)
+    assert enclosing_radius(x) == auto_threshold(x, k=1) == 2 * float(np.float32(3e38))
+
+
 @cuda
 def test_cech_h0_does_not_depend_on_max_dim():
     from flash_ph import cech_persistence

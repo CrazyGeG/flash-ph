@@ -208,6 +208,18 @@ def pair_lengths(points: Tensor, i: Tensor, j: Tensor, cutoff: float) -> Tensor:
     return out
 
 
+def pair_squares(points: Tensor, i: Tensor, j: Tensor, cutoff: float = math.inf) -> Tensor:
+    """Float64 squares of the same lengths, infinite from the squared cutoff on."""
+    out = points.new_empty(len(i), dtype=torch.float64)
+    if len(i):
+        cutoff = torch.tensor([cutoff], dtype=torch.float64, device=points.device)
+        kernels.pair_squares[(triton.cdiv(len(i), 128),)](
+            points.contiguous(), i.contiguous(), j.contiguous(), out, cutoff,
+            len(i), points.shape[1],
+            BLOCK=128, enable_fp_fusion=False)
+    return out
+
+
 @lru_cache(maxsize=None)
 def _keeps_subnormals() -> bool:
     """Whether kernels can keep subnormal numbers. Older versions of Triton cannot."""

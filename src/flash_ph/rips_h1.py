@@ -206,15 +206,21 @@ def _flow(faces: Tensor, triangles: Tensor, row: int) -> Tensor | None:
 
     Returns None if several triangles need too many entries at once.
     """
-    nothing = len(faces) - 1
     row = torch.arange(row, row + len(triangles), device=faces.device)
     edge = torch.cat((faces[triangles[:, 0].long()], triangles[:, 1:]), dim=1)
-    key = cancel_pairs((row[:, None] << 32 | edge).flatten())
+    most = _MAX_ENTRIES // 8 if len(triangles) > 1 else math.inf
+    return _substitute(faces, (row[:, None] << 32 | edge).flatten(), most)
+
+
+def _substitute(faces: Tensor, key: Tensor, most: float) -> Tensor | None:
+    """Replace the edges in keys ``row << 32 | edge`` until only births are left."""
+    nothing = len(faces) - 1
+    key = cancel_pairs(key)
     while len(key):
         edge = key & LOW
         if (faces[edge, 0] == edge).all():
             break
-        if len(key) > _MAX_ENTRIES // 8 and len(triangles) > 1:
+        if len(key) > most:
             return None
         # Several steps at once save sorts, which matters if there are few keys.
         after = edge

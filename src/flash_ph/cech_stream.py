@@ -21,6 +21,7 @@ import triton.language as tl
 from flash_ph.boruvka import spanning_forest
 from flash_ph._h1_pairs import cancel_pairs
 from flash_ph.cech import _MARGIN, _ball_values, _check_capacity, _h1_bars, _radii
+from flash_ph.edges import pair_squares
 from flash_ph.kernels import cech_stream as kernels
 from flash_ph.kernels.cech import FLOOR
 
@@ -32,15 +33,6 @@ _SAMPLE = 2048   # random points tried before the blocks, a multiple of _BLOCK
 _MAX_DENSE = 16_000
 _MAX_OPEN = 0.1
 _BUDGET = 1 << 26  # entries of a temporary boolean or index array
-
-
-def _squared(x: Tensor, i: Tensor, j: Tensor) -> Tensor:
-    """Float64 squared distances, summed as in the dense matrix."""
-    out = torch.zeros(len(i), dtype=torch.float64, device=x.device)
-    for c in x.unbind(1):
-        delta = c[i.long()].double() - c[j.long()]
-        out.addcmul_(delta, delta)
-    return out
 
 
 def _spatial_order(x: Tensor) -> Tensor:
@@ -132,7 +124,7 @@ class _Cloud:
         of the last kind, which are optional. ``settle(positions)`` may drop
         pairs that a scan of the random sample has decided.
         """
-        length = _squared(self.X.T, p, q)
+        length = pair_squares(self.X.T, p, q)
         near = length * (1 + 4 * self.margin) < self.covered[p.long()]
         for k in near.nonzero()[:, 0].split(1 << 20):
             yield k, (self.table, self.no_offsets, _TABLE, _TABLE), True
@@ -224,8 +216,8 @@ def _inner_points(c: _Cloud, p: Tensor, q: Tensor, stop: int) -> Tensor:
 def _confirmed(c: _Cloud, p: Tensor, q: Tensor, inner: Tensor) -> Tensor:
     """Whether float64 agrees that ``inner`` is a point clearly inside the ball."""
     m = inner.clamp_min(0)
-    return (inner >= 0) & (_squared(c.x, p, m) + _squared(c.x, q, m)
-                           < _squared(c.x, p, q) * (1 - _MARGIN))
+    return (inner >= 0) & (pair_squares(c.x, p, m) + pair_squares(c.x, q, m)
+                           < pair_squares(c.x, p, q) * (1 - _MARGIN))
 
 
 def _needed(c: _Cloud, p: Tensor, q: Tensor, r: Tensor) -> Tensor:
@@ -251,7 +243,7 @@ def _critical_triangles(
             TABLE=table, K=4, BS=_BLOCK, num_warps=4), p.device)
         P, Q = P[edge.long()], Q[edge.long()]
         key = torch.stack((_key(c, P, Q), _key(c, P, r), _key(c, Q, r)))
-        value = torch.stack((_squared(c.x, P, Q), _squared(c.x, P, r), _squared(c.x, Q, r)))
+        value = torch.stack([pair_squares(c.x, *ends) for ends in ((P, Q), (P, r), (Q, r))])
         # Keys break ties, so each triangle comes from exactly one longest edge.
         longest = (value[1:] < value[0]) | ((value[1:] == value[0]) & (key[1:] < key[0]))
         ball = _ball_values(*value)
@@ -324,7 +316,7 @@ def stream_diagrams(x: Tensor, max_radius: float) -> tuple[Tensor, Tensor] | Non
     p, q = _open_pairs(c, reach if reach < 2.0 ** 30 else math.inf, cut)
     if n <= _MAX_DENSE and len(p) > _MAX_OPEN * n * (n - 1) / 2:
         return None
-    value = _squared(c.x, p, q)
+    value = pair_squares(c.x, p, q)
     # Pairs this short are never ruled out, so all of them are in the list.
     if len(value) and float(value.min()) * scale ** 2 <= 2 * FLOOR:
         return _to_matrix(n, "Some points are too close relative to the extent")

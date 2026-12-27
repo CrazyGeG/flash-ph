@@ -12,6 +12,12 @@ from flash_ph import cech_persistence
 pytestmark = pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA required")
 
 
+@pytest.fixture(autouse=True)
+def without_graph(monkeypatch):
+    """Smaller clouds use the search in a graph otherwise."""
+    monkeypatch.setattr("flash_ph.cech_graph._MAX_EDGES", 0)
+
+
 @pytest.fixture
 def both(monkeypatch):
     """Diagrams of the dense and the streaming path for one input."""

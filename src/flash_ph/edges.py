@@ -210,6 +210,18 @@ def tile_pairs(tiles: Tiles) -> tuple[Tensor, Tensor]:
     return i, j
 
 
+def tile_distances(x: Tensor, y: Tensor) -> Tensor:
+    """Float64 distances for threshold estimation, with the same rounding as edges."""
+    m, d = x.shape
+    n = len(y)
+    out = x.new_empty((m, n), dtype=torch.float64)
+    if m and n:
+        grid = (triton.cdiv(m, 32), triton.cdiv(n, 32))
+        kernels.tile_distances[grid](
+            x.contiguous(), y.contiguous(), out, m, n, d, enable_fp_fusion=False)
+    return out
+
+
 def pair_lengths(points: Tensor, i: Tensor, j: Tensor, cutoff: float, squares=False) -> Tensor:
     """Float64 lengths, rounded once to float32, or -1 from the cutoff on."""
     out = points.new_empty(len(i), dtype=torch.float64 if squares else torch.float32)

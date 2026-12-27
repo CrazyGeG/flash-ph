@@ -128,8 +128,8 @@ def _settled(late: Late, graph: Graph, limit: float) -> bool:
     """Prove that no triangle from the limit on can end an H1 or start an H2 class."""
     kind, n, E = late.kind, late.n, len(graph.length)
     pairs = n * (n - 1) // 2
-    few = kind.lune and pairs <= min(h1._LARGE, _WHOLE * E)
-    most = pairs if few else _SEARCH * h1.blocks_for(4 * E, n)
+    few = kind.lune and pairs <= min(h1._LARGE, _WHOLE * E, h1._room(late.points))
+    most = 2 * pairs if few else _SEARCH * h1.blocks_for(4 * E, n)
     found = h1._beyond(graph, limit, late, most, kind.critical_triangles)
     if found is not None or not few:
         return found is not None and not len(found[1])

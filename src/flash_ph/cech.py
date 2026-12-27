@@ -15,16 +15,16 @@ import math
 
 import torch
 from torch import Tensor
+import triton
 
 from flash_ph import edges
 from flash_ph.edges import pair_squares
 from flash_ph.graph import Graph
-from flash_ph.h1 import Search, diagrams
+from flash_ph.h1 import Search
 from flash_ph.kernels import cech as kernels
 from flash_ph.kernels import late as late_kernels
 from flash_ph import late as shared
 from flash_ph.late import MAX_AXES, Late, coordinate_error, emit
-from flash_ph.rips import _as_points
 
 # Points tried as fourth points before each third point decides its own triangle. If they
 # leave more than ``_MOST`` triangles on an edge, float64 decides.
@@ -45,17 +45,14 @@ def margin(d: int) -> float:
     return (d + 8) * 2.0 ** -47
 
 
-def _ball_values(longest: Tensor, a: Tensor, b: Tensor) -> Tensor:
-    """Squared ball diameters of non-obtuse triangles from squared sides.
-
-    This form does not cancel for thin triangles. The clamp keeps every triangle
-    at or above its longest edge, also for right angles and repeated points.
-    """
-    low, high = torch.minimum(a, b), torch.maximum(a, b)
-    t = (high - longest) + low
-    value = 2 * low * high * longest / (2 * low * high - t * t / 2)
-    value = torch.where(t > 0, value, longest)
-    return torch.maximum(longest, value.nan_to_num(0.0))
+def _ball_values(*sides: Tensor) -> Tensor:
+    """Squared ball diameters of triangles from squared sides, the longest one first."""
+    out = torch.empty_like(sides[0])
+    if len(out):
+        late_kernels.ball_values[(triton.cdiv(len(out), 128),)](
+            *(side.contiguous() for side in sides), out, len(out), BLOCK=128,
+            enable_fp_fusion=False)
+    return out
 
 
 def _settle(graph: Graph, faces: Tensor, begin: int, end: int, limit: float) -> Tensor:
@@ -81,7 +78,7 @@ def _settle(graph: Graph, faces: Tensor, begin: int, end: int, limit: float) -> 
             x, scaled, graph.near, graph.near_rank, *lookup, faces, rows, found, count,
             graph.n, d, begin, end, cut, coordinate_error(d), num_warps=1,
             LOOKUP=len(graph.table) > 0)
-        rows = rows[:int(found)]
+        rows = graph.shorter(rows[:int(found)])
     else:
         rank = graph.order
         rows = graph.rows(((rank >= begin) & (rank < end)).nonzero()[:, 0])
@@ -224,54 +221,3 @@ class Cech:
         Together with it, they are the boundary of a tetrahedron, which may be an H2 birth.
         """
         return Cech.late_triangles(late, pairs, inner=True)
-
-
-@torch.no_grad()
-def cech_persistence(
-    points, max_radius: float = float("inf"), max_dim: int = 1,
-) -> list[Tensor]:
-    """Exact Čech persistent homology through H2 over Z/2 on CUDA.
-
-    A simplex enters at the radius of its minimum enclosing ball. This is the
-    filtration of the union of balls of that radius around the points.
-    Values are radii, so an edge enters at half its length. ``rips_persistence``
-    uses the full edge length instead.
-
-    Parameters
-    ----------
-    points : (n, d) array-like
-        Point cloud coordinates. NumPy arrays are moved to CUDA.
-    max_radius : float
-        Maximum radius (strict < inequality). Default: no limit. With H2, outliers
-        and distant clusters need one, and so do large clouds with more than 64 coordinates.
-    max_dim : int
-        Highest dimension, 0, 1 or 2. Default 1.
-
-    Returns
-    -------
-    list[Tensor]
-        One diagram per dimension, each (K, 2) float32, sorted by (birth, death).
-        Classes alive at ``max_radius`` have death ``inf``. H1 and H2 bars whose
-        endpoints agree in float32 are omitted.
-
-    Notes
-    -----
-    The search uses neighbour lists of a graph, which take about 140 bytes per edge.
-    Without a radius, or with a large one, the shortest pairs usually suffice for H1.
-    H2 needs all pairs up to its last death, and lists of their common neighbours.
-
-    Squared lengths are float64 sums. Simplices whose exact values differ by less
-    than their rounding error count as tied, also at the cutoff.
-    """
-    if not max_radius >= 0:
-        raise ValueError(f"max_radius must be non-negative, got {max_radius}")
-    if max_dim not in (0, 1, 2):
-        raise ValueError(f"max_dim must be 0, 1 or 2, got {max_dim}")
-    points = _as_points(points)
-    if not points.is_cuda:
-        raise RuntimeError("cech_persistence requires CUDA, please move the points there")
-    # Repeated points meet at radius 0, also if this square underflows.
-    radius = float(max_radius)
-    cutoff = max(4 * radius * radius, 5e-324) if radius else 0.0
-    with torch.cuda.device(points.device):
-        return diagrams(Cech, points, cutoff, max_dim)

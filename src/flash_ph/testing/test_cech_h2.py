@@ -104,6 +104,42 @@ def test_common_sphere_at_cut():
         assert expected[2][0][1] == (INF if r == 7. else 7.)
 
 
+CIRCLE = [[7888, -31059], [-11475, 29920], [25200, 19795], [-4901, -31668], [26312, 18291]]
+
+
+@pytest.mark.parametrize("points, r", [
+    ([[-1, -2, -2. ** -25], [-1, 1, 0], [0, 1, -2. ** -25], [1, -1, 2. ** -25]],
+     1.5811388300841898),
+    (np.array(CIRCLE) @ [[1, 2, 2], [2, 1, -2]], 96135.)])
+def test_equal_balls_at_the_cutoff(points, r):
+    """Triangles do not enter before the tetrahedron that has the same ball."""
+    x = np.array(points, dtype=np.float32)
+    for r in (math.nextafter(r, 0), r, math.nextafter(r, INF), INF):
+        for order in ([0, 1, 2, 3], [3, 1, 0, 2], [2, 0, 3, 1], [1, 3, 2, 0]):
+            y = np.concatenate((x[order], x[4:]))
+            assert bars(cech_persistence(y, r, 2)) == exact_complex("cech", y, r, 2)
+
+
+def test_death_at_the_middle_of_two_radii():
+    """A cutoff beyond the last death does not change its last digit."""
+    x = np.array([[-14884385, 12840744, 13286100], [11650504, -15255252, -13946079],
+                  [15570060, -6670444, -16614105], [11670759, -14325556, 14883612]], np.float32)
+    for r in (INF, math.nextafter(23726569., INF)):
+        assert bars(cech_persistence(x, r, 2)) == exact_complex("cech", x, r, 2)
+
+
+def test_order_of_nearly_equal_balls():
+    """Two balls differ by less than their radii do in float32, whatever graph finds them."""
+    x = np.array([[-2. ** -24, 0, 0], [1, 0, 0], [0.06896474957466125, 0.25339430570602417, 0],
+                  [0.2942447066307068, 0.455702543258667, 0],
+                  [0.6500070691108704, -0.387187123298645, 0.27853909134864807]], np.float32)
+    assert bars(cech_persistence(x, INF, 2)) == exact_complex("cech", x, INF, 2)
+    line = np.zeros((2304, 3), np.float32)
+    for width in (19., 19.6):  # the first graph is larger without the second one
+        line[:, 0] = np.linspace(50, 50 + width, len(line))
+        assert len(cech_persistence(np.concatenate((x, line)), 12.5, 2)[2]) == 0
+
+
 def test_longer_edge_in_flow():
     # Point 4 is inside the ball of 012 but 04 is longer than 01.
     x = torch.tensor([[-1., 0., 0.], [1., 0., 0.], [0., 1.7, 0.], [0., .56, 1.65],

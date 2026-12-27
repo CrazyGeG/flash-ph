@@ -13,25 +13,24 @@ import torch
 from torch import Tensor
 
 
-def _validate_cutoff(max_edge_length: float) -> float:
+def _validate_cutoff(value: float, name: str = "max_edge_length") -> float:
     # NumPy scalars would otherwise square and compare in their own precision.
-    max_edge_length = float(max_edge_length)
+    value = float(value)
     # Positive infinity requests all finite edges. NaN selects none silently.
-    if not (max_edge_length >= 0):
-        raise ValueError(
-            f"max_edge_length must be non-negative, got {max_edge_length}"
-        )
-    return max_edge_length
+    if not value >= 0:
+        raise ValueError(f"{name} must be non-negative, got {value}")
+    return value
 
 
 def _as_points(points) -> Tensor:
     """Convert and check coordinates at the precision used by the kernels."""
     from_numpy = isinstance(points, np.ndarray)
     if from_numpy:
-        # torch.from_numpy rejects reversed views, including singleton axes.
-        if any(stride < 0 for stride in points.strides):
-            points = points.copy()
-        points = torch.from_numpy(points)
+        if points.dtype.kind not in "biuf":
+            raise ValueError("points must have real coordinates")
+        # PyTorch cannot share reversed arrays, and some types not at all.
+        with np.errstate(over="ignore"):
+            points = torch.from_numpy(np.array(points, dtype=np.float32, order="C"))
     if not isinstance(points, Tensor):
         raise TypeError("points must be a NumPy array or PyTorch tensor")
     if points.ndim != 2 or points.shape[1] == 0:
@@ -106,8 +105,6 @@ def sorted_edges(
     else:
         i, j, dist = _cpu_edge_enumerate(
             points.float(), len(points), max_edge_length, max_edges=max_edges)
-        if 2 * len(i) > torch.iinfo(torch.int32).max:
-            raise OverflowError("Rips adjacency offsets exceed int32")
         # Finite float32 points can be farther apart than float32 can express.
         if max_edge_length > torch.finfo(torch.float32).max and dist.isinf().any():
             raise OverflowError("Rips edge lengths exceed float32")
@@ -155,6 +152,17 @@ def _cpu_edge_enumerate(
         return empty, empty.clone(), pts.new_empty(0)
     if max_edges is not None and max_edges < 0:
         raise ValueError("max_edges must be non-negative")
+    pairs = n * (n - 1) // 2
+    limit = pairs if max_edges is None else min(pairs, int(max_edges))
+
+    def check(edges):
+        if edges > limit:
+            raise MemoryError("Rips graph exceeds max_simplices")
+        if 2 * edges > torch.iinfo(torch.int32).max:
+            raise OverflowError("Rips graph has too many edges for int32 offsets")
+
+    if max_edge_length == float("inf"):
+        check(pairs)
     x = pts.detach().double().contiguous().numpy()
     if n < 256:
         # Avoid compiling another kernel for a small, one-off query.
@@ -164,8 +172,7 @@ def _cpu_edge_enumerate(
             squared += np.square(coord[i] - coord[j])
         length = np.sqrt(squared)
         keep = length < max_edge_length
-        if max_edges is not None and np.count_nonzero(keep) > max_edges:
-            raise MemoryError("Rips graph exceeds max_simplices")
+        check(np.count_nonzero(keep))
         return (torch.from_numpy(i[keep].astype(np.int32)),
                 torch.from_numpy(j[keep].astype(np.int32)),
                 torch.from_numpy(length[keep]).float())
@@ -185,8 +192,6 @@ def _cpu_edge_enumerate(
 
     # Stop at the edge budget, even for a dense input. Scratch is bounded
     # independently of the number of potential pairs.
-    pairs = n * (n - 1) // 2
-    limit = pairs if max_edges is None else min(pairs, int(max_edges))
     capacity = min(1 << 18, pairs, limit + 1)
     i, j, count = 0, 1, 0
     parts = []
@@ -195,8 +200,7 @@ def _cpu_edge_enumerate(
         dist = np.empty(capacity, np.float32)
         used, i, j = _distance_batch(x, axis, max_edge_length, i, j, u, v, dist)
         count += used
-        if count > limit:
-            raise MemoryError("Rips graph exceeds max_simplices")
+        check(count)
         if used:
             parts.append((u[:used], v[:used], dist[:used]))
         capacity = min(capacity, limit + 1 - count)

@@ -53,6 +53,12 @@ def test_neighbour_lists(monkeypatch, name, n, d, r, rows):
     assert torch.equal(g.rows(every[::3]), g.rows(every)[::3])
 
 
+def test_no_table_for_nearly_empty_graphs():
+    for n, some in ((1 << 11, True), (1 << 17, False)):
+        g = h1._graph(Rips, torch.arange(float(n), device="cuda")[:, None], squared(1.01))
+        assert len(g.length) == n - 1 and (len(g.table) > 0) == some
+
+
 @pytest.mark.parametrize("table", [True, False])
 def test_ranks_of_pairs(monkeypatch, table):
     if not table:

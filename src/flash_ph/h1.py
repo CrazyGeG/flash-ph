@@ -43,6 +43,8 @@ _LARGE = 1 << 25
 # the free memory that the largest graph may take.
 _BYTES = 200
 _SHARE = 0.7
+# Fewer points than that are no problem together with a distant one.
+_MOST_FAR = 64
 # Points in the sample that predicts when long classes die. With few points, a short search
 # for late triangles comes first, which may take this many blocks.
 _SAMPLE = 512
@@ -125,8 +127,7 @@ def _room(points: Tensor) -> int:
 def _tiles(points: Tensor, limit: float) -> edges.Tiles:
     """Tiles that mark all pairs with a squared length below ``limit``, and few others."""
     most = _room(points) if len(points) ** 2 // 2 > _LARGE else _LARGE
-    # A little farther, since the sums there are rounded differently.
-    return edges.near_tiles(points, math.sqrt(limit) * (1 + 1e-12), most)[0]
+    return edges.near_tiles(points, limit, most)[0]
 
 
 def _graph(kind, points: Tensor, limit: float) -> Graph:
@@ -467,21 +468,55 @@ def intervals(birth: Tensor, killer: Tensor, value: Tensor) -> Tensor:
 
 
 def _h0(late: Late) -> Tensor:
-    """Internal merge values (Rips lengths or squared Čech diameters)."""
+    """Values at which components merge, ascending."""
+    points, n, kind = late.points, late.n, late.kind
+
+    def below(limit):
+        """The pairs with squares below a limit in ascending order, and their values."""
+        i, j = edges.tile_pairs(_tiles(points, limit))
+        square, order = pair_squares(points, i, j, limit).sort(stable=True)
+        order = order[square < math.inf]
+        return torch.stack((i, j), 1)[order], kind.value(square[:len(order)])
+
+    def merges(ends, value):
+        return value[spanning_forest(*ends.T.contiguous(), n)]
+
+    if n * (n - 1) // 2 > _TRIAL:
+        # If the shortest pairs connect all points, no other one matters.
+        limit = _Lengths(points, late.cutoff).quantile(max(_FIRST[0], _FIRST[1] * n))
+        found = merges(*below(limit))
+        if limit == late.cutoff or len(found) == n - 1:
+            return found
     limit, tail, square, _, graph = _first_limit(late)
-    if graph is not None:
-        # The pilot graph is already sorted and has the requested limit.
-        # Only finite edges have lengths. Other marked pairs stay out.
-        ends = torch.cat((graph.ends(slice(len(graph.length))), tail))
-        joins = spanning_forest(*ends.T.contiguous(), late.n)
-        return torch.cat((graph.length, late.kind.value(square)))[joins]
-    i, j = edges.tile_pairs(_tiles(late.points, limit))
-    value = pair_squares(late.points, i, j, limit)
-    value, order = value.sort(stable=True)
-    order = order[value < math.inf]
-    ends = torch.cat((torch.stack((i, j), 1)[order], tail))
-    joins = spanning_forest(*ends.T.contiguous(), late.n)
-    return late.kind.value(torch.cat((value[:len(order)], square))[joins])
+    if graph is None:
+        ends, value = below(limit)
+    else:
+        # Already sorted, and marked pairs from the limit on have no length.
+        ends, value = graph.ends(slice(len(graph.length))), graph.length
+    return merges(torch.cat((ends, tail)), torch.cat((value, kind.value(square))))
+
+
+def _outlier(kind, points: Tensor) -> tuple[Tensor, Tensor] | None:
+    """The other points, and the value at which a very distant one joins them.
+
+    Let all points but one be within b of a point c, and that one at distance a > 3b. The others
+    form a simplex before any edge to it. In a Rips filtration, its link is then always a
+    simplex, too, so it only changes H0. In a Čech filtration, all simplices with it have
+    diameters from a - b to a + 2b, and it only changes H0 if these have the same radius
+    in float32.
+    """
+    centre = points[:3].median(0).values
+    distance = torch.linalg.vector_norm(points - centre, dim=1, dtype=torch.float64)
+    (a, b), (far, _) = distance.topk(2)
+    if not a > 5 * b:
+        return None
+    others = torch.arange(len(points), device=points.device, dtype=torch.int32)
+    others = others[others != far]
+    square = pair_squares(points, others.new_full(others.shape, int(far)), others)
+    last = (square.amax().sqrt() + 3 * b) ** 2 * (1 + 1e-12)
+    if not kind.lune and kind.unit(last) > kind.unit(square.amin()):
+        return None
+    return points[others], kind.unit(kind.value(square.amin(0, keepdim=True)))
 
 
 def diagrams(kind, points: Tensor, cutoff: float, max_dim: int = 1) -> list[Tensor]:
@@ -500,11 +535,16 @@ def diagrams(kind, points: Tensor, cutoff: float, max_dim: int = 1) -> list[Tens
     h0[:repeats, 1] = 0
     if n - repeats < 2 or not cutoff:
         return [h0] + [h0[:0].clone() for _ in range(max_dim)]
+    # All squared values are below twice that of the diagonal of a box around the points.
+    if cutoff < math.inf and cutoff > 4 * float(
+            (points.amax(0).double() - points.amin(0)).square().sum()):
+        cutoff = math.inf
+    far = []
+    while cutoff == math.inf and len(points) > _MOST_FAR and (found := _outlier(kind, points)):
+        points, value = found
+        far.insert(0, value)
     # Axes on which all points agree add nothing to the lengths.
     points = points[:, (points != points[0]).any(0)].contiguous()
-    # All squared values are below twice that of the diagonal of a box around the points.
-    if cutoff > 4 * float((points.amax(0).double() - points.amin(0)).square().sum()):
-        cutoff = math.inf
     if len(points) ** 2 // 2 > _TRIAL:
         points = points[edges.spatial_order(points)].contiguous()
     late = Late(kind, points, cutoff)
@@ -519,7 +559,7 @@ def diagrams(kind, points: Tensor, cutoff: float, max_dim: int = 1) -> list[Tens
             merges, found = _h0(late), []
     except torch.cuda.OutOfMemoryError as error:
         raise MemoryError("The diagrams need more memory, please set a smaller cutoff") from error
-    merges = kind.unit(merges)
+    merges = torch.cat((kind.unit(merges), *far))
     h0[repeats:repeats + len(merges), 1] = merges
     lost, higher = merges.isinf().any(), []
     for value in found:

@@ -21,15 +21,15 @@ from torch import Tensor
 import triton
 
 from flash_ph import h1
-from flash_ph.cech import _ball_values, margin
+from flash_ph.cech import Cech, _ball_values, margin
 from flash_ph.graph import Graph
 from flash_ph.h2 import Search, number
 from flash_ph.kernels import cech_h2 as kernels
 from flash_ph.late import emit
 
 
-def _at_cut(points) -> float:
-    """Resolve a possible tie at the strict cutoff with integer products.
+def _exact(points) -> float:
+    """Squared ball diameter of a tetrahedron by integer products, rounded once.
 
     Scale the float32 coordinates to integers. Clear denominators in
     the two perpendicular equations of ``kernels.grow``. A non-interior
@@ -121,12 +121,14 @@ def search(graph: Graph, ends: Tensor, limit: float, size: int) -> Search:
         kernels.values[(triton.cdiv(len(tetra), 128),)](
             tetra, ends, graph.length, *graph.lookup(), values, face, len(tetra), WIDTH=128,
             LOOKUP=len(graph.table) > 0, enable_fp_fusion=False)
-        if limit < math.inf:
-            near = ((face < limit) & ((values - limit).abs() <= 1e-12 * limit)).nonzero()[:, 0]
-            if len(near):
-                corners = torch.cat((ends[tetra[near, 0]], tetra[near, 1:]), 1)
-                exact = values.new_tensor([_at_cut(x) for x in graph.points[corners].tolist()])
-                values[near] = torch.maximum(face[near], exact)
+        # Integers decide near the cutoff, and near the middle between two float32 radii.
+        low, high = values * (1 - 1e-12), values * (1 + 1e-12)
+        unsure = (low < limit) & (limit <= high) | (Cech.unit(low) < Cech.unit(high))
+        near = (unsure & (face < limit)).nonzero()[:, 0]
+        for part in near.split(1 << 12) if len(near) else ():
+            corners = torch.cat((ends[tetra[part, 0]], tetra[part, 1:]), 1)
+            exact = values.new_tensor([_exact(x) for x in graph.points[corners].tolist()])
+            values[part] = torch.maximum(face[part], exact)
     keep = (values < limit).nonzero()[:, 0]
     if len(keep) >= 1 << 31:
         raise MemoryError("Too many tetrahedra for exact Čech H2")

@@ -3,9 +3,6 @@ from __future__ import annotations
 
 import torch
 from torch import Tensor
-import triton
-
-from flash_ph.kernels import gradient as kernels
 
 # From so many edges on, the graphics card is faster than one CPU thread, if there are
 # also many points or even more edges.
@@ -33,6 +30,10 @@ def _boruvka(i: Tensor, j: Tensor, n: int) -> Tensor | None:
 
     None if a component would be reached along very many edges.
     """
+    # Only here, because CPU versions of PyTorch come without Triton.
+    import triton
+    from flash_ph.kernels import gradient as kernels
+
     component = torch.arange(n, device=i.device, dtype=torch.int32)
     out = torch.empty_like(component)
     best = i.new_full((n,), torch.iinfo(torch.int64).max, dtype=torch.int64)

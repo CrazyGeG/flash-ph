@@ -560,14 +560,37 @@ def link_parts(
 
 @triton.jit
 def ball_value(longest, a, b):
-    """Squared ball diameters as in ``cech._ball_values``, from squared sides in float64."""
+    """Squared diameter of the ball of a triangle, from its squared sides in float64.
+
+    With t = a + b - L, it is q = 4abL / (4ab - t^2), or L for t <= 0. The remainder of the
+    division, q t^2 - 4ab (q - L), corrects the last digit. So the value is nearly always
+    that of exact arithmetic, rounded once, and triangles with the same ball agree.
+    """
     low = tl.minimum(a, b)
     high = tl.maximum(a, b)
-    t = (high - longest) + low
-    twice = 2 * low * high
-    acute = (t > 0) & (twice > 0)
-    value = twice * longest / tl.where(acute, twice - t * t / 2, 1.0)
-    return tl.maximum(longest, tl.where(acute, value, longest))
+    # Without a rounding error, as well as q - L below.
+    less = high - longest
+    t = low + less
+    product = 4 * low * high
+    square = t * t
+    acute = (t > 0) & (product > 0)
+    rest = tl.where(acute, product - square, 1.0)
+    q = product * longest / rest
+    more = q - longest
+    x = product * more
+    error = tl.fma(q, square, -x) - tl.fma(product, more, -x)
+    error += q * (tl.fma(t, t, -square) + 2 * t * ((low - t) + less))
+    error -= tl.fma(4 * low, high, -product) * more
+    return tl.maximum(longest, tl.where(acute, q + error / rest, longest))
+
+
+@triton.jit
+def ball_values(LONGEST, A, B, OUT, size, BLOCK: tl.constexpr):
+    """``ball_value`` for lists of sides."""
+    i = tl.program_id(0) * BLOCK + tl.arange(0, BLOCK)
+    on = i < size
+    tl.store(OUT + i, ball_value(tl.load(LONGEST + i, on, 1.0), tl.load(A + i, on, 1.0),
+                                 tl.load(B + i, on, 1.0)), on)
 
 
 @triton.jit

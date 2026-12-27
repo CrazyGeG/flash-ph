@@ -55,7 +55,7 @@ Before column reduction, the complex can be simplified by **edge collapse**: rem
 
 ## 3. flash-ph Pipeline: GPU Acceleration
 
-Automatic diagrams on CUDA never list the simplices of a filtration. Rips and Čech
+Automatic diagrams on CUDA never list all simplices of a filtration. Rips and Čech
 filtrations share one pipeline and differ only in the rules of the search:
 
 ```
@@ -94,7 +94,7 @@ screens each tile. Only pairs that pass are computed again, exactly.
 
 1. **Boxes.** With more than 1.5 million pairs, the points are first sorted along a
    Z-curve through their five widest axes. Cells of the curve with more than 32 points, as in
-   dense parts or next to a distant point, get a finer curve of their own. With more than 32,768 tiles, one program
+   dense parts or next to a distant point, get a finer curve through the widest axes there. With more than 32,768 tiles, one program
    compares the bounding boxes of $32 \times 32$ pairs of blocks. The gap between two boxes is at most each
    distance between their points, and it has the same relative rounding error.
    Tiles whose gap exceeds $\varepsilon$ by more than that are never visited. For 200,000 points in
@@ -122,8 +122,8 @@ lanes. If a point has more neighbours, one global sort replaces this.
 **Lookup.** The bits of the tiles also serve as an index. A table names the tile of any
 two blocks, the tile has the neighbours of a point among 32 others as a mask, and
 counting the bits before the wanted one gives its position in the list. These three
-reads replace a binary search with up to eleven. The table takes 1 GiB for 524,288
-points. Beyond that, binary searches remain.
+reads replace a binary search in the list. The table takes 1 GiB for 524,288
+points. Beyond that, or with more than 32 entries per edge, binary searches remain.
 
 ### 3.2 Edges and triangles that matter
 
@@ -226,7 +226,7 @@ $pry$ and $qry$ are clearly smaller. It is redundant itself if the point deepest
 gives three earlier triangles in the same order, where triangles that differ in one point are
 compared by that point if their values agree. This is a total order of all triangles, so rule 3
 applies. For 4,000 points on a circle without noise, of 2.7 billion triangles that contain the
-centre, a few thousand remain.
+centre, fewer than 50,000 remain.
 
 ### 3.4 Forest, gradient flow and pairing
 
@@ -280,8 +280,20 @@ with all of them. Later critical edges are found without listing the pairs
 $n / 64$ makes the graph much smaller. If classes are left at the limit, the triangles
 that end them are searched among later pairs. If that would take longer than a larger graph,
 the graph is extended. The triangles found are used in parts, the earliest first, until all
-classes have ended. For 16,000 points on a circle, about 200,000 balls that are almost equal
+classes have ended. For 16,000 points on a circle, several 100,000 balls that are almost equal
 follow the first one that matters.
+
+**H0 alone.** If the shortest pairs connect all points, no other pair matters. So the first
+graph often suffices, without a search and in any number of dimensions.
+
+**Distant points.** Without a cutoff, single points far away are left out first. Let all other
+points be within $b$ of a point $c$, and this one at a distance $a > 3b$. The others form a
+simplex at the length $2b$, before the first edge to it. In a Rips filtration its link is then
+always a simplex, so it only joins the others with its shortest edge. In a Čech filtration, balls of
+the same size around two points can meet the ball around the distant one in two parts, which
+makes a very short loop. All simplices with that point have diameters from $a - b$ to $a + 2b$. It
+is left out if this range has a single radius in float32. That holds for values such as
+$10^{30}$ in place of missing data.
 
 **A bound for the last death.** 512 sampled points often tell when the last class dies. The
 complex of a sample is a part of that of all points, so a cycle that bounds in the sample
@@ -303,9 +315,9 @@ without a cutoff must fit into one graph with all pairs, which limits it to abou
 
 1. **Blocks.** One program per point $p$ compares its 32 nearest neighbours with balls around
    blocks of 1,024 and then 32 consecutive points $q$. With $t$ the angle between $ps$ and
-   $pq$ and $\rho = |ps| / |pq|$, the rule is $\cos t - \rho > \sqrt w \sin t$, and both $t$
-   and $\rho$ are largest for one point of the ball. So one neighbour settles pairs of any
-   length, also those with a very distant point.
+   $pq$ and $\rho = |ps| / |pq|$, the rule is $\cos t - \rho > \sqrt w \sin t$. It holds for
+   all points of a ball if it does for the largest $t$ and the largest $\rho$ there. So one
+   neighbour settles pairs of any length, also those with a very distant point.
 2. **Lunes with a centre.** On a curve, chords leave the directions of near neighbours. For
    Rips, take a point $p$, a block of points $q$, and a point $s$ near the middle. If every
    group of points that may meet the lune of any pair $pq$ is closer to $s$ than $|pq|$, all
@@ -388,7 +400,7 @@ the rows of bits of Section 3.3. It orders later edges in another way if their l
 equal ones rule it out. If a link is disconnected, or if no search is fast enough,
 the graph is extended to about four times as many edges. If all H2 classes left started below half
 of the current limit, it is extended at least up to the last H2 death in a sample. So clouds
-without a cutoff are fast if no void lives long. An outlier or a distant cluster may
+without a cutoff are fast if no void lives long. A distant cluster may
 need a graph with all pairs up to its distance. For 20,000 uniform points in the unit cube and no
 cutoff, 2 million of 200 million pairs are enough, and all three diagrams take 0.12 s.
 
@@ -406,7 +418,8 @@ tetrahedra around their centre, whose balls have no point inside. With ties, rig
 flat tetrahedra can remain as well.
 
 **Parents.** In boundaries, a triangle $abc$ with a point $s$ inside its ball becomes
-$abs + acs + bcs$, which have smaller balls. An obtuse triangle $abx$ with the longest edge $ab$
+$abs + acs + bcs$, which have smaller balls. Only if $abc$ has a right angle at $c$, $abs$ is an
+obtuse triangle with the same ball. An obtuse triangle $abx$ with the longest edge $ab$
 has the ball of $ab$. With a point $m$ inside, it becomes $axm + bxm$, and $abm$ drops out with
 $ab$. These choices need not agree with one point per ball. A parent may have longer edges to
 the triangle than its own, so the longest edge of each new triangle is found again.
@@ -677,11 +690,17 @@ round to the same float32 value during conversion remain indistinguishable.
 - Edges of equal length are ordered by their colex index. Automatic diagrams use the
   order of the tiles instead, and beyond the graph the numbers of the points. That does not
   change the diagram. Repeated points are merged first, which only adds zero H0 bars.
-- Čech ball values are computed in float64 from the squares of the sides, in a form that
-  does not cancel for thin simplices, and radii are rounded once to float32. Exact arithmetic can
-  decide otherwise if a value is within a few units in the last place of float64 from the cutoff,
-  or from the middle between two float32 numbers. Only tetrahedra near a finite cutoff are
-  compared in integers. So a triangle whose circumradius equals `max_radius` may be included.
+- Čech ball values are computed in float64 from the squares of the sides, and radii are rounded
+  once to float32. For triangles with squared sides $a, b \le L$ and $t = a + b - L > 0$, the value
+  is $q = 4abL / (4ab - t^2)$. The remainder $q t^2 - 4ab\,(q - L)$ of this division, computed with
+  fused operations, corrects the last digit. The result is nearly always the exact value for these
+  squares, rounded once. So triangles with the same ball agree, and also with tetrahedra around
+  its centre. Integers replace the values of tetrahedra near the cutoff or near the middle between
+  two float32 radii.
+- The squares themselves are rounded. If they are not exact, a triangle whose circumradius equals
+  `max_radius` may be included, and a radius may differ in the last digit of float32.
+- Rips compares the length of an edge with the cutoff, and Čech its square with $4r^2$. If one of
+  them had to be rounded, an edge of length $2r$ can be excluded there and included here.
 
 **Lengths from float32 arithmetic.** On many GPUs float64 is 32 to 64 times slower
 than float32. That does not matter for the few pairs of a sparse graph. The matrix of
@@ -729,7 +748,10 @@ each rounded once, and divide by $|pq|^2$. This gives $\delta$ and $h^2$ of Sect
 $9u$, and the rule allows for $10^{-6}$ in both. Comparisons between balls have a relative margin
 of $10^{-5}$. What float32 cannot decide is searched again in float64. A point counts as inside
 a ball if it is so by a relative margin of $(d + 8)\, 2^{-47}$ in float64, which is 64 times the
-rounding error. A simplex within it is kept.
+rounding error. A simplex within it is kept. Beyond the graph, the search for H2 also decides in
+float32 whether a point is inside the ball of a triangle, with a margin of $64 (d + 4)\, u$. We
+estimate the error at $25 (2d + 7)\, u$ at most, and measured less than $10 u$ for random triangles
+in 2 to 64 dimensions.
 Edges whose squares differ by a factor of $2^{90}$ or more are searched with separate scales.
 
 **Pairs beyond the graph.** The scans work from float32 coordinates, scaled by a power of two so

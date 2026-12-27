@@ -1,6 +1,6 @@
 # flash-ph
 
-**GPU-accelerated exact Rips persistent homology**
+**GPU-accelerated exact Rips and Čech persistent homology**
 
 flash-ph computes exact Vietoris-Rips persistent homology (H0, H1, H2) over Z/2Z using PyTorch + Triton kernels on NVIDIA GPUs. Use `rips_persistence` for intervals, `rips_persistence_pairs` or `rips_apparent_pairs` for simplex identities, and `rips_decomposition` for sparse boundary matrices. The `RipsComplex` class provides the same queries.
 
@@ -17,11 +17,11 @@ pip install -e ".[dev]"
 |---------|---------|-------|
 | Python | >= 3.10 | Tested on 3.11 |
 | PyTorch | >= 2.5 | With CUDA (tested: 2.10.0+cu128) |
-| Triton | >= 3.1 | Auto-installed with PyTorch (tested: 3.6.0, briefly 3.1, 3.2, 3.4 and 3.5) |
-| Numba | >= 0.60 | CPU fallback for cohomology reduction (tested: 0.63.1) |
+| Triton | >= 3.1 | Auto-installed with PyTorch (tested: 3.6.0, and the kernels of automatic diagrams with 3.1, 3.2, 3.4 and 3.5) |
+| Numba | >= 0.60 | Last part of the reduction, CPU simplex pairs (tested: 0.63.1) |
 | NumPy | >= 1.24 | Tested: 2.3.5 |
 | SciPy | | Sparse matrices |
-| giotto-ph | | Diagram reduction on CPU and in the automatic CUDA path |
+| giotto-ph | | Diagrams on the CPU, for H1 + H2 on CUDA and with `backend="giotto"` |
 
 **Dev extras (for testing and benchmarks):**
 
@@ -76,12 +76,12 @@ homology of the union of balls. Values are radii: an edge enters at half its
 length, whereas `rips_persistence` uses the full length. The ambient dimension
 hardly matters, but time grows with the intrinsic dimension.
 
-The search uses the neighbour lists of a graph, as for Rips. Without `max_radius`, a
-graph with a small part of all pairs is usually enough to find every H1 bar, and the few
-later pairs that matter are searched separately. On an A40, 100,000 points near a
-sphere in space take 0.26 s without a radius, and 29,339 conformations of a ring of
-11 atoms (33 coordinates, 2.5 million edges) take 0.08 s. The slowest inputs are large
-unbounded clouds of high intrinsic dimension.
+The search is the same as for Rips. Without `max_radius`, a graph with a small part of
+all pairs is usually enough to find every H1 bar, and the few later pairs that matter are
+searched separately. On an A40, 100,000 points near a sphere in space take 0.11 s
+without a radius, and 29,339 conformations of a ring of 11 atoms (33 coordinates, 2.5
+million edges) take 0.06 s. The slowest inputs are large unbounded clouds of high
+intrinsic dimension.
 
 ### Simplex pairs
 
@@ -204,7 +204,7 @@ quadratically. Neither the diagram API nor pair queries pay for this export.
 
 - **Exact** Vietoris-Rips persistent homology over Z/2Z.
 - **Euclidean metric** from float32 coordinates. Squared differences are summed in float64 and each length is rounded once to float32. It does not depend on the device or coordinate order, except for sums within float64 rounding error of a float32 rounding boundary or the cutoff.
-- `max_dim` in {0, 1, 2}. H2 is opt-in (`max_dim=2`) and requires n < 65536.
+- `max_dim` in {0, 1, 2}. H2 is opt-in (`max_dim=2`) and requires n < 65536. `cech_persistence` requires CUDA and has H0 and H1.
 - **Strict filtration**: only simplices with diameter < `max_edge_length` are included.
 - **Output format**: list of `(K, 2)` float32 tensors of `(birth, death)` pairs. Essential features have `death = inf`.
 - **Inputs** must be real, finite NumPy arrays or PyTorch tensors of shape `(n, d)` with `d >= 1`. Coordinates are converted to float32 before distance calculations. Center large-offset float64 coordinates before conversion if float32 would round distinct points together. NumPy inputs move to CUDA when available.
@@ -226,10 +226,10 @@ In high dimensions, pairwise distances concentrate around their mean, so `auto_t
 For persistence diagrams, the execution path depends on the device and dimension.
 
 - **Edge enumeration** works on tiles of 32 x 32 pairs of points. For more than about 8,000 points, bounding boxes of spatially sorted blocks rule out distant tiles first. One float32 pass marks the pairs that may be edges, prefix sums give their places in the output, and float64 sums decide.
-- **H0** uses the Borůvka spanning forest with edge ranks as weights. Each round contracts all selected edges, including conflicting proposals for the same root. For diagrams, graphs of up to 524,288 edges use a union-find on the CPU instead, which avoids the device synchronizations and gives the same forest.
-- **Automatic CUDA diagrams** for H1 never list the triangles. The GPU searches the common neighbours of each edge and keeps the few triangles that can end a class, by a theorem of [Koyama et al.](https://arxiv.org/abs/2307.16333) In up to four dimensions most links are settled from the coordinates, 32 edges of a point at a time. It then writes their boundaries as sums of H1 births and pairs most births with triangles, and one CPU thread reduces what is left. On dense graphs with up to 32,768 points it only lists the edges up to the length at which all H1 classes are dead, so a cutoff is rarely needed for speed. H1 + H2 requests collapse edges with a Triton kernel, then use giotto-ph. Graphs with a vertex degree above 2,048 use the serial giotto-ph collapse there. CPU diagrams use giotto-ph for both steps.
+- **Automatic CUDA diagrams** for H1 never list the triangles. One Triton program per edge searches the common neighbours of its ends and keeps only what can end a class. For Rips H1 this uses a theorem of [Koyama et al.](https://arxiv.org/abs/2307.16333), and for Čech the balls without inner points. The GPU then finds the spanning forest of the critical edges for H0, writes the boundaries as sums of births and pairs most of them. One CPU thread reduces what is left.
+- **Without a cutoff**, H0 and H1 start from a graph with a small part of all pairs. Once no H1 class is left there, the few later edges that join components complete the diagrams. If a class lives on, for example around outliers or on a large loop, the pairs beyond the graph are searched from coordinates. So a cutoff is rarely needed for speed.
 - **giotto-ph runs on one thread.** With version 0.2.4 we saw runs on 8 or more threads occasionally lose intervals on a sparse 50,000-point input.
-- **Explicit CUDA diagrams** with `backend="gpu"`, simplex queries and matrix export use the original graph without collapse. The timings below predate the sparse GPU reduction path.
+- **Explicit CUDA diagrams** with `backend="gpu"`, simplex queries and matrix export use the original graph without collapse, and `backend="giotto"`, like `"auto"` for H1 + H2, collapses edges on the GPU before giotto-ph reduces.
 
 All Triton kernels pay a one-time JIT compilation cost on first invocation (see Warmup below).
 
@@ -258,77 +258,14 @@ for the largest tile's key storage in bytes. The separate
 hardware. Start small. Density selection uses pairwise distances on CPU
 and counting visits every triangle outside the timed region.
 
-### Historical end-to-end measurements
-
-The following A100-80GB results used the earlier automatic H0+H1+H2
-pipeline and an eight-thread giotto-ph baseline. They predate the bounded
-edge workspace, explicit GPU reduction and current parity checks. Cutoffs
-change with point count, so graph density and the number of higher simplices
-also change.
-
-| Config | Threshold | flash-ph | ripser | giotto-ph | vs ripser | vs giotto-ph |
-|--------|-----------|----------|--------|-----------|-----------|--------------|
-| n=500 d=10 | 2.8 | 73 ms | 134 ms | 100 ms | 1.8x | 1.4x |
-| n=1K d=10 | 2.5 | 68 ms | 218 ms | 153 ms | 3.2x | 2.2x |
-| n=2K d=10 | 2.2 | 69 ms | 372 ms | 280 ms | 5.4x | 4.0x |
-| n=5K d=10 | 1.8 | 61 ms | 1,259 ms | 535 ms | 20.5x | 8.7x |
-| n=10K d=10 | 1.6 | 49 ms | 4,938 ms | 1,409 ms | 101x | 29x |
-| n=20K d=10 | 1.4 | 43 ms | 19,161 ms | 3,406 ms | 445x | 79x |
-| n=500 d=50 | 8.0 | 21 ms | 24 ms | 134 ms | 1.1x | 6.2x |
-| n=1K d=50 | 7.5 | 17 ms | 35 ms | 158 ms | 2.0x | 9.2x |
-
-The current comparison scripts give each baseline the same point cloud.
-The giotto-ph baseline uses `n_threads=-1` and edge collapse. Each timed result is
-checked against Ripser outside the timing window. The checks preserve
-multiplicity, compare finite endpoints and essential births with absolute
-tolerance `1e-4`, and ignore only exact diagonal bars. At a cutoff tie,
-Ripser can include an edge that flash-ph excludes. Use identical prefiltered
-graphs to isolate reduction parity in that case.
-
-### Historical scaling (H0+H1, A100-80GB)
-
-How large can flash-ph go? The practical limit is **n x graph density**, not n alone. flash-ph targets d >= 4, where Alpha complexes are unavailable and Rips is the standard approach.
-
-**High-dimensional data (sparse regime — flash-ph sweet spot):**
-
-In d >= 10, distance concentration keeps the Rips graph naturally sparse at moderate thresholds. This is where flash-ph scales to very large n:
-
-| n | d | threshold | edges | time | GPU mem |
-|---|---|-----------|-------|------|---------|
-| 10K | 10 | 1.60 | 26K | 19ms | 19MB |
-| 100K | 10 | 1.10 | 81K | 114ms | 266MB |
-| 500K | 10 | 0.90 | 298K | 2.0s | 6.5GB |
-| 50K | 50 | 6.20 | 31K | 134ms | 75MB |
-| 200K | 50 | 6.00 | 176K | 1.7s | 1.1GB |
-
-**d=4 with sparse thresholds** (local structure, not full manifold topology):
-
-| n | threshold | edges | time | GPU mem |
-|---|-----------|-------|------|---------|
-| 50K | 0.35 | 566K | 942ms | 857MB |
-| 200K | 0.23 | 1.7M | 3.3s | 2.0GB |
-| 500K | 0.15 | 2.0M | 3.0s | 6.5GB |
-| **1M** | **0.11** | **2.3M** | **4.9s** | **26GB** |
-
-**Important: manifolds vs random data.** The n=1M result above uses random Gaussian data with a sparse threshold. For **low-dimensional manifolds** (e.g., Clifford torus T² in R⁴) where capturing topology requires a large threshold, the Rips graph is much denser:
-
-| Data | n | threshold | edges | density | H1 correct? |
-|------|---|-----------|-------|---------|-------------|
-| Clifford torus | 500 | 1.10 | 29K | 23% | Yes (H1_ess=2) |
-| Clifford torus | 1,000 | 1.10 | 117K | 23% | Yes (H1_ess=2) |
-| Clifford torus | 2,000 | 1.10 | — | 23% | Triangle count exceeds 42M |
-
-On a 2D manifold, edge density is **fixed by the threshold** (not by n), so E grows as O(n²) at any topology-preserving threshold. This is a fundamental limitation of Rips complexes, not specific to flash-ph — ripser and giotto-ph hit the same wall. For large-scale manifold data, use the **Flood complex** (available in flash-tda) or **Alpha complex** (d <= 3) instead.
-
-**Implementation limits and historical examples**
+### Limits
 
 | Constraint | Limit | Reason |
 |-----------|-------|--------|
+| Edges | at most 2^30 | int32 offsets of the neighbour lists |
+| Neighbours | 32,768 earlier ones at one end of each edge | Widest Triton program. Near neighbours or bit rows settle most edges without this limit. Otherwise `MemoryError` is raised. |
 | n for H2 | < 65,536 | 16-bit vertex packing in int64 keys |
-| Neighbours for H1 | ≤ 16,384 earlier ones at one end of each edge | Applies to automatic H1 diagrams on CUDA, which otherwise fall back to giotto-ph. Bit rows settle most links of dense graphs with up to 32,768 points without this limit. At most 2^31 - 1 triangles may be critical, others do not count. CPU simplex-pair queries raise `MemoryError` if stored columns exceed 100 million entries. The explicit GPU link scanner has separate limits. |
-| GPU memory | Device dependent | Account for the graph, requested outputs, support growth and temporary storage. |
-| High-d random data | **~1M points** | 5s, 26GB on A100-80GB (d=4, sparse threshold) |
-| Low-d manifold (topology-preserving) | **~1K points** | Density fixed by manifold geometry |
+| GPU memory | about 140 bytes per edge | Neighbour lists and their search. Without a cutoff, only a part of the pairs becomes edges. |
 
 ## Related Work
 
@@ -344,13 +281,13 @@ flash-ph builds on and complements several lines of work in computational persis
 | **SpecSeq++** | 2025 | GPU-parallel boundary matrix reduction via spectral sequences | CUDA | Dynamic block partition of boundary matrix |
 | **Sparse Rips** (Sheehy; Cavanna et al.) | 2013/2015 | O(n)-size approximate filtration via greedy nets | No | Geometric net-based sparsification |
 | **Flood Complex** | 2025 | Delaunay of landmarks + ball flooding | PyTorch | Witness-based subcomplex |
-| **flash-ph** | 2025 | GPU sparse edge enum + edge collapse + apparent pairs | **Triton** | **Thresholded sparse COO/CSR** |
+| **flash-ph** | 2025 | One GPU program per edge finds the few simplices that matter, for Rips and Čech | **Triton** | **Neighbour lists of a part of all pairs** |
 
 **What flash-ph contributes that no prior method does:**
 - GPU edge enumeration (Triton) that skips distant tiles, screens the others in one pass and derives the neighbour lists for H1 without a global sort of the adjacency
 - Exactly rounded lengths from float32 arithmetic on GPUs with slow float64
-- GPU Boruvka MST for H0 (parallel union-find)
-- Exact parallel edge collapse on the GPU (Triton), so giotto-ph only reduces the collapsed graph for H1 + H2
+- Links of all edges searched on the GPU for H1 of Rips and Čech filtrations, also for pairs that no graph has to hold
+- Exact parallel edge collapse on the GPU (Triton) before giotto-ph reduces H1 + H2
 
 The CUDA boundary reducer uses simultaneous additions from the first
 column with each pivot. See [ALGORITHM.md](ALGORITHM.md) for the order
@@ -358,7 +295,7 @@ and the exact pruning criterion.
 
 ## Warmup
 
-The first call to `rips_persistence` pays Triton JIT compilation costs, plus Numba for the H1 reduction and CPU simplex pairs (typically 5--15 seconds depending on GPU and kernel configuration). Subsequent calls reuse cached kernels. All benchmark numbers above exclude warmup.
+The first call to `rips_persistence` or `cech_persistence` pays Triton JIT compilation costs, plus Numba for the reduction (typically 5--15 seconds depending on GPU and kernel configuration). Subsequent calls reuse cached kernels. All benchmark numbers exclude warmup.
 
 ## Run the current benchmarks
 

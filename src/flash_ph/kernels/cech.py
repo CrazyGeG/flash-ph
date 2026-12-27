@@ -1,75 +1,34 @@
-"""Triton kernels that find the edges and triangles a Čech filtration needs.
+"""Triton kernels that find the edges and triangles of a Čech filtration in a graph.
 
-All kernels read a dense float32 matrix of squared distances of at most ``PEAK``.
-They discard a simplex only if the test holds beyond the rounding error. Keeping
-a redundant simplex is always exact and only costs time.
+They read the sorted neighbour lists of ``graph.py``. Squared lengths come in float32,
+rounded once from float64 and scaled so that the longest is at most 1. With L = |pq|^2, a
+point s has
 
-The tests divide lengths before they multiply, so they do not depend on the scale.
-Entries near the smallest float32 have an absolute error. It stays far below the
-margins only if the longest edge is above ``FLOOR``. Callers must rescale the matrix
-for shorter edges, see ``cech._bands``. Far entries may then saturate at ``FAR``.
+    depth = (|pq|^2 - |ps|^2 - |qs|^2) / 2L,
 
-A triangle pqr is redundant if some point c gives three triangles pqc, prc and
-qrc of strictly smaller value: their boundaries add up to that of pqr. This
-includes every point inside the ball of an acute triangle.
+which is positive if it is inside the ball of pq. The squared distances of s from
+the middle of pq and from the line pq are (1/4 - depth) L and ``off`` L.
+
+Every triangle below the cutoff with longest edge pq and no obtuse angle has the
+centre of its ball at most sqrt(wide L) / 2 from the middle of pq. If
+depth^2 > wide * off, s lies in all balls through p and q with such centres. Then
+no needed triangle has pq as its longest edge.
 """
 from __future__ import annotations
 
-import torch
-from torch import Tensor
 import triton
 import triton.language as tl
 
-PEAK = 2.0 ** 59
-FAR = 2.0 ** 62
-FLOOR = 1e-30
-_FLOOR = tl.constexpr(FLOOR)
+from flash_ph.kernels.late import ball_value, least, wide
+from flash_ph.kernels.tiles import locate, lower_bound
 
-
-@triton.jit
-def _pairs(D, OUT, n, BQ: tl.constexpr, BS: tl.constexpr):
-    """For each pair p < q write m, a point clearly inside its ball, or -1.
-
-    The value is -2 - m if no critical triangle can have pq as longest edge.
-    The circumcentre of such a triangle lies within |pq| / sqrt(12) of the
-    midpoint of pq. A point inside every ball centred there rules all of them out.
-    """
-    p = tl.program_id(0)
-    first = tl.program_id(1) * BQ
-    if first + BQ > p + 1:
-        q = first + tl.arange(0, BQ)
-        valid = (q > p) & (q < n)
-        P = D + p.to(tl.int64) * n
-        Q = D + q.to(tl.int64) * n
-        L = tl.load(P + q, valid, 0.0)
-        inner = tl.full([BQ], -1, tl.int32)
-        best = tl.full([BQ], 3e38, tl.float32)
-        done = ~valid
-        s0 = 0
-        live = True
-        while live:
-            s = s0 + tl.arange(0, BS)
-            ok = s < n
-            a = tl.load(P + s, ok, 3e37)[None, :]
-            b = tl.load(Q[:, None] + s[None, :], valid[:, None] & ok[None, :], 3e37)
-            total = a + b
-            low = tl.min(total, 1)
-            at = s0 + tl.argmin(total, 1).to(tl.int32)
-            inner = tl.where((low < best) & (low < L * (1 - 1e-5)), at, inner)
-            best = tl.minimum(best, low)
-            # depth: L/4 - |s - mid|^2.  off: squared distance of s from line pq.
-            l = L[:, None]
-            # Both are relative to l.
-            unit = tl.where(l > _FLOOR, l, 1.0)
-            depth = (l - total) / unit * 0.5
-            deep = (depth > 1e-3) & (l > _FLOOR)
-            skew = tl.where(deep, a - b, 0.0) / unit
-            off = 0.25 - depth - skew * skew * 0.25
-            kill = deep & (3 * depth * depth * 0.999 > off + 1e-6)
-            done = done | (tl.max(kill.to(tl.int32), 1) > 0)
-            s0 += BS
-            live = (s0 < n) & (tl.min(done.to(tl.int32), 0) == 0)
-        tl.store(OUT + p.to(tl.int64) * n + q, tl.where(done, -2 - inner, inner), valid)
+# Bounds for the absolute error of ``depth`` and ``off`` from rounded squares.
+_ERROR = tl.constexpr(1e-6)
+# Relative margin of all comparisons of squares and balls.
+_MARGIN = tl.constexpr(1e-5)
+_FAR = tl.constexpr(3e18)
+# Listed pairs beyond the limit have at least this square, which is scaled like the others.
+_BEYOND = tl.constexpr(1e18)
 
 
 @triton.jit
@@ -91,136 +50,230 @@ def _ball(x, y, z):
 
 
 @triton.jit
-def _triangles(
-    D, I, J, OUT_E, OUT_R, COUNT, n, capacity, K: tl.constexpr, BS: tl.constexpr,
+def nearby_witnesses(
+    X, SQUARE, NEAR, NEAR_RANK, TABLE, SIDES, PTR, NBR, RANK, blocks, steps,
+    FACES, LEFT, COUNT, CAPACITY, n, d, begin, end, cut, error, LOOKUP: tl.constexpr,
 ):
-    """Emit non-obtuse triangles pqr with longest edge pq.
+    """Settle edges that a near neighbour rules out as longest edge.
 
-    Drops those that are redundant by one of K points close to the midpoint of pq.
+    One program takes a point p and 32 edges pq with q > p at a time, and tests the
+    32 nearest neighbours s of p from coordinates. FACES gets the edges ps and qs
+    to the deepest s. The other edges go to LEFT as rows (rank, p, q, size), like
+    those of ``orient``.
     """
-    e = tl.program_id(0)
-    p = tl.load(I + e).to(tl.int64)
-    q = tl.load(J + e).to(tl.int64)
-    P = D + p * n
-    Q = D + q * n
-    L = tl.load(P + q)
-
-    # Best point in each of K interleaved groups of blocks.
-    best = tl.full([K], 3e18, tl.float32)
-    w = tl.full([K], 0, tl.int32)
-    slot = tl.arange(0, K)
-    group = 0
-    for s0 in range(0, n, BS):
-        s = s0 + tl.arange(0, BS)
-        ok = (s < n) & (s != p) & (s != q)
-        total = tl.load(P + s, ok, 3e18) + tl.load(Q + s, ok, 3e18)
-        low = tl.min(total, 0)
-        at = s0 + tl.argmin(total, 0).to(tl.int32)
-        better = (slot == group) & (low < best)
-        best = tl.where(better, low, best)
-        w = tl.where(better, at, w)
-        group += 1
-        if group == K:
-            group = 0
-    use = ((best < 2 * L) & (L > _FLOOR))[:, None]
-    W = D + w.to(tl.int64)[:, None] * n
-    wp = tl.load(W + p, use, 0.0)
-    wq = tl.load(W + q, use, 0.0)
-    base = _ball(L, wp, wq)
-    # The value of pqw is exactly L then, below that of any acute triangle on pq.
-    # Comparing rounded values would miss this for nearly right triangles.
-    inner = wp + wq < L * (1 - 1e-5)
-
-    for r0 in range(0, n, BS):
-        r = r0 + tl.arange(0, BS)
-        ok = (r < n) & (r != p) & (r != q)
-        a = tl.load(Q + r, ok, 3e18)
-        b = tl.load(P + r, ok, 3e18)
-        ok = ok & (a <= L) & (b <= L) & (a + b >= L * (1 - 1e-5))
-        if tl.max(ok.to(tl.int32), 0) > 0:
-            a = tl.where(ok, a, 1.0)
-            b = tl.where(ok, b, 1.0)
-            limit = (_ball(L, a, b) * (1 - 1e-5))[None, :]
-            pair = use & ok[None, :]
-            wr = tl.load(W + r[None, :], pair, 0.0)
-            acute = ((b - L) + a > 1e-6 * L)[None, :]
-            cone = pair & ((base < limit) | (inner & acute))
-            cone = cone & (_ball(b[None, :], wp, wr) < limit)
-            cone = cone & (_ball(a[None, :], wq, wr) < limit)
-            ok = ok & (tl.max(cone.to(tl.int32), 0) == 0)
-            size = tl.sum(ok.to(tl.int32), 0)
-            if size > 0:
-                at = tl.atomic_add(COUNT, size.to(tl.int64), sem="relaxed")
-                at = at + tl.cumsum(ok.to(tl.int32), 0) - 1
-                tl.store(OUT_E + at, e, ok & (at < capacity))
-                tl.store(OUT_R + at, r, ok & (at < capacity))
+    p = tl.program_id(0)
+    lane = tl.arange(0, 32)
+    start = tl.load(PTR + p)
+    stop = tl.load(PTR + p + 1)
+    on = start + lane < stop
+    s = tl.load(NEAR + start + lane, on, 0)
+    nearer = tl.load(NEAR_RANK + start + lane, on, 2147483647)
+    at = lower_bound(NBR, start, stop, p, steps)
+    while at < stop:
+        e = tl.load(RANK + at + lane, at + lane < stop, -1)
+        mine = (e >= begin) & (e < end)
+        q = tl.load(NBR + at + lane, mine, 0)
+        L = tl.load(SQUARE + e, mine, 1.0)
+        inner = tl.zeros([32, 32], tl.float32)
+        own = tl.zeros([32], tl.float32)
+        for k in range(d):
+            axis = X + k.to(tl.int64) * n
+            origin = tl.load(axis + p)
+            delta = tl.load(axis + s, on, 0.0) - origin
+            own += delta * delta
+            inner += delta[:, None] * (tl.load(axis + q, mine, 0.0) - origin)[None, :]
+        # In units of L: products (s - p)(q - p) and squares |ps|^2.
+        inner = inner / L[None, :]
+        depth = inner - own[:, None] / L[None, :]
+        skew = 2 * inner - 1
+        off = tl.maximum(0.25 - depth - skew * skew * 0.25, 0.0)
+        # Only earlier edges count. Far points could overflow.
+        depth = tl.where(nearer[:, None] < e[None, :], depth, -1.0)
+        sure = depth - error
+        rules = (sure > 0) & (sure * sure > wide(cut, L, _ERROR, 1 / 3)[None, :] * (off + error))
+        done = mine & (tl.max(rules.to(tl.int32), 0) > 0)
+        pick = start + tl.argmax(depth, 0).to(tl.int32)
+        m = tl.load(NEAR + pick, done, 0)
+        other, _ = locate(TABLE, SIDES, PTR, NBR, blocks, steps, q, m, done, LOOKUP)
+        out = FACES + 2 * e.to(tl.int64)
+        tl.store(out, tl.load(NEAR_RANK + pick, done, 0), done)
+        tl.store(out + 1, tl.load(RANK + other, done, 0), done)
+        left = mine & ~done
+        one = left.to(tl.int64)
+        found = tl.sum(one, 0)
+        if found > 0:
+            slot = tl.atomic_add(COUNT, found) + tl.cumsum(one, 0) - 1
+            size = lower_bound(NEAR_RANK, tl.where(left, start, 0),
+                               tl.where(left, stop, 0), e, steps) - start
+            left = left & (slot < CAPACITY)
+            tl.store(LEFT + 4 * slot, e, left)
+            tl.store(LEFT + 4 * slot + 1, p, left)
+            tl.store(LEFT + 4 * slot + 2, q, left)
+            tl.store(LEFT + 4 * slot + 3, size, left)
+        at += 32
 
 
 @triton.jit
-def _needed(D, TP, TQ, TR, OUT, n, BS: tl.constexpr):
-    """Test one triangle for redundancy against every point."""
-    t = tl.program_id(0)
-    p = tl.load(TP + t).to(tl.int64)
-    q = tl.load(TQ + t).to(tl.int64)
-    r = tl.load(TR + t).to(tl.int64)
-    P = D + p * n
-    Q = D + q * n
-    R = D + r * n
-    pq = tl.load(P + q)
-    pr = tl.load(P + r)
-    qr = tl.load(Q + r)
-    limit = _ball(pq, pr, qr) * (1 - 1e-5)
-    acute = (pr - pq) + qr > 1e-6 * pq  # pq is the longest edge
-    needed = tl.full([], 1, tl.int32)
-    s0 = 0
-    live = pq > _FLOOR
-    while live:
-        s = s0 + tl.arange(0, BS)
-        ok = s < n
-        a = tl.load(P + s, ok, 3e18)
-        b = tl.load(Q + s, ok, 3e18)
-        c = tl.load(R + s, ok, 3e18)
-        ok = ok & (a < limit) & (b < limit) & (c < limit)
-        a = tl.where(ok, a, 1.0)
-        b = tl.where(ok, b, 1.0)
-        c = tl.where(ok, c, 1.0)
-        inner = acute & (a + b < pq * (1 - 1e-5))
-        ok = ok & ((_ball(pq, a, b) < limit) | inner) & (_ball(pr, a, c) < limit)
-        ok = ok & (_ball(qr, b, c) < limit)
-        hit = tl.max(ok.to(tl.int32), 0)
-        needed = needed * (1 - hit)
-        s0 += BS
-        live = (s0 < n) & (hit == 0)
-    tl.store(OUT + t, needed)
+def _exact_ball(x, y, z):
+    """``ball_value`` for sides in any order, which gives the same for the same triangle."""
+    low = tl.minimum(x, y)
+    high = tl.maximum(x, y)
+    return ball_value(tl.maximum(high, z), low, tl.minimum(high, z))
 
 
-def pair_witnesses(D: Tensor) -> Tensor:
-    """(n, n) int32 matrix of ``_pairs`` codes, defined above the diagonal."""
-    n = len(D)
-    out = torch.empty((n, n), dtype=torch.int32, device=D.device)
-    _pairs[(n, triton.cdiv(n, 32))](D, out, n, BQ=32, BS=32, num_warps=4)
-    return out
+@triton.jit
+def _earlier(value, other, x, y):
+    """Order of triangles by balls, and by the points x and y in which they differ."""
+    return (value < other) | ((value == other) & (x < y))
 
 
-def triangle_candidates(D: Tensor, i: Tensor, j: Tensor) -> tuple[Tensor, Tensor]:
-    """Pair positions and third vertices, unordered. ``i`` and ``j`` are int32."""
-    capacity = 1 << 22
-    while True:
-        edge, third = (torch.empty(capacity, dtype=torch.int32, device=D.device)
-                       for _ in range(2))
-        count = torch.zeros(1, dtype=torch.int64, device=D.device)
-        if i.numel():
-            _triangles[(i.numel(),)](
-                D, i, j, edge, third, count, len(D), capacity, K=4, BS=64, num_warps=4)
-        size = int(count)
-        if size <= capacity:
-            return edge[:size].long(), third[:size].long()
-        capacity = size
+@triton.jit
+def _entry(values, lane, at):
+    return tl.sum(tl.where(lane == at, values, 0), 0)
 
 
-def needed_triangles(D: Tensor, p: Tensor, q: Tensor, r: Tensor) -> Tensor:
-    """Mask of triangles that no point makes redundant."""
-    out = torch.empty(p.numel(), dtype=torch.int32, device=D.device)
-    if p.numel():
-        _needed[(p.numel(),)](D, p, q, r, out, len(D), BS=64, num_warps=2)
-    return out > 0
+@triton.jit
+def lens(
+    ORDER, EDGES, SQUARE, NEAR, NEAR_RANK, NEAR_SQUARE, SQUARES, EXACT_SQUARE, TABLE, SIDES,
+    PTR, NBR, RANK, blocks, steps, FACES, COUNT, OUT, CAPACITY, cut,
+    WIDTH: tl.constexpr, CENTRAL: tl.constexpr, MOST: tl.constexpr, EXACT: tl.constexpr,
+    LOOKUP: tl.constexpr,
+):
+    """Find an inner point and the needed triangles of one edge pq per program.
+
+    The lanes hold the points x with |px| <= |pq|. EDGES has rows (rank, p, q, size),
+    see ``orient``, and ORDER selects one of them. NEAR_SQUARE and SQUARES are the
+    squared lengths in the lists by rank and by vertex.
+
+    FACES gets the edges px and qx to the deepest point x, or -1 if none is inside the
+    ball of pq. OUT gets rows (pq, px, qx) for all triangles that no lane makes redundant.
+    Each step computes the distances of one point y to the others. As a fourth point, y
+    may make triangles redundant. As a third point, its own triangle is decided.
+
+    FACES gets -3 if float32 cannot tell what is inside the ball, or if CENTRAL fourth
+    points leave more than MOST triangles, as for points on a circle. Then EXACT repeats the
+    search. It orders triangles by float64 balls, and by the points in which they differ.
+    """
+    row = EDGES + 4 * tl.load(ORDER + tl.program_id(0))
+    e = tl.load(row)
+    p = tl.load(row + 1)
+    q = tl.load(row + 2)
+    L = tl.load(SQUARE + e)
+    lane = tl.arange(0, WIDTH)
+    valid = lane < tl.load(row + 3)
+    start = tl.load(PTR + p)
+    x = tl.load(NEAR + start + lane, valid, 0)
+    place, hit = locate(TABLE, SIDES, PTR, NBR, blocks, steps, q, x, valid, LOOKUP)
+    b = tl.load(NEAR_SQUARE + start + lane, hit, _FAR)
+    a = tl.load(SQUARES + place, hit, _FAR)
+    total = a + b
+    if EXACT:
+        longest = tl.load(EXACT_SQUARE + e)
+        rank = tl.load(RANK + place, hit, 0)
+        # Later edges are at least as long as this one.
+        hit = hit & (rank < e)
+        to_p = tl.load(EXACT_SQUARE + tl.load(NEAR_RANK + start + lane, hit, 0), hit, 0.0)
+        to_q = tl.load(EXACT_SQUARE + rank, hit, 0.0)
+        order = ball_value(longest, to_p, to_q)
+        both = tl.where(hit, to_p + to_q, float("inf"))
+        deepest = tl.argmin(both, 0).to(tl.int32)
+        clear = longest * (1 - tl.load(EXACT_SQUARE - 1))
+        inside = tl.min(both, 0) < clear
+        code = tl.full([], -1, tl.int32)
+        todo = hit & (both >= clear)
+    else:
+        order = total
+        deepest, exists, low = least(total, lane, hit, hit)
+        inside = low < L * (1 - _MARGIN)
+        code = tl.where(~exists | (low > L * (1 + _MARGIN)), -1, -3)
+        todo = hit & (total >= L * (1 - _MARGIN))
+    m = tl.load(NEAR + start + deepest, inside, 0)
+    place, _ = locate(TABLE, SIDES, PTR, NBR, blocks, steps, q, m, inside, LOOKUP)
+    face = tl.load(NEAR_RANK + start + deepest, inside, 0)
+    tl.store(FACES + 2 * e, tl.where(inside, face, code))
+    face = tl.load(RANK + place, inside, 0)
+    tl.store(FACES + 2 * e + 1, tl.where(inside, face, code))
+
+    depth = (L - total) / L * 0.5
+    skew = tl.where(hit, a - b, 0.0) / L
+    off = tl.maximum(0.25 - depth - skew * skew * 0.25, 0.0)
+    sure = depth - _ERROR
+    # The largest value of ``wide`` that some point rules out.
+    ruled = tl.max(tl.where(hit & (sure > 0), sure * sure / (off + _ERROR), 0.0), 0)
+    if ruled <= wide(cut, L, _ERROR, 1 / 3):
+        a = tl.where(hit, a, 1.0)
+        b = tl.where(hit, b, 1.0)
+        ball = _ball(L, a, b)
+        limit = ball * (1 - _MARGIN)
+        # The ball of pqx is that of pq then, smaller than that of acute triangles on
+        # pq. Rounded balls would miss this for nearly right triangles.
+        inner = hit & (total < L * (1 - _MARGIN))
+        acute = (b - L) + a > 1e-6 * L
+        todo = todo & (a <= L) & (b <= L) & (limit < cut)
+        # Each triangle has its own centre, at the distance that belongs to its ball.
+        todo = todo & (ruled <= ball / L * (1 + 1e-6) - 1)
+        free = hit
+        steps_left = CENTRAL
+        live = tl.max(todo.to(tl.int32), 0) > 0
+        while live:
+            if EXACT:
+                value = tl.min(tl.where(todo, order, float("inf")), 0)
+                tied = todo & (order == value)
+                pick = tl.argmin(tl.where(tied, x, 2147483647), 0).to(tl.int32)
+                third = True
+            else:
+                # First the points closest to the middle of pq, then only third points.
+                pick, third, _ = least(total, lane, free & (todo | (steps_left > 0)), todo)
+            y = tl.load(NEAR + start + pick)
+            by = tl.load(NEAR_SQUARE + start + pick)
+            place, _ = locate(TABLE, SIDES, PTR, NBR, blocks, steps, q, y, True, LOOKUP)
+            ay = tl.load(SQUARES + place)
+            bally = _ball(L, ay, by)
+            bound = bally * (1 - _MARGIN)
+            other = hit & (lane != pick)
+            seen, near = locate(TABLE, SIDES, PTR, NBR, blocks, steps, y, x,
+                                other & (todo | third), LOOKUP)
+            h = tl.load(SQUARES + seen, near, 1.0)
+            with_p = _ball(b, by, h)
+            with_q = _ball(a, ay, h)
+            if EXACT:
+                cover = _earlier(value, order, y, x)
+                # The point that is deepest in the ball of pqy. The weights are those of
+                # the corners for its centre.
+                yp = _entry(to_p, lane, pick)
+                yq = _entry(to_q, lane, pick)
+                # Listed pairs beyond the limit have no exact length.
+                joined = near & (h < _BEYOND)
+                to_y = tl.load(EXACT_SQUARE + tl.load(RANK + seen, joined, 0), joined, 0.0)
+                power = yq * (longest + yp - yq) * to_p + yp * (longest + yq - yp) * to_q
+                power = power + longest * (yp + yq - longest) * to_y
+                at = tl.argmin(tl.where(joined, power, float("inf")), 0).to(tl.int32)
+                z = _entry(x, lane, at)
+                zp = _entry(to_p, lane, at)
+                zq = _entry(to_q, lane, at)
+                zy = _entry(to_y, lane, at)
+                drop = _earlier(_entry(order, lane, at), value, z, y)
+                drop = drop & _earlier(_exact_ball(zp, yp, zy), value, z, q)
+                drop = drop & _earlier(_exact_ball(zq, yq, zy), value, z, p)
+                drop = drop & (tl.max(joined.to(tl.int32), 0) > 0)
+            else:
+                cover = (bally < limit) | ((ay + by < L * (1 - _MARGIN)) & acute)
+                some = (ball < bound) | (inner & ((by - L) + ay > 1e-6 * L))
+                some = some & near & (with_p < bound) & (with_q < bound)
+                drop = tl.max(some.to(tl.int32), 0) > 0
+            cover = cover & near & (with_p < limit) & (with_q < limit)
+            if third:
+                if ~drop:
+                    slot = tl.atomic_add(COUNT, tl.full([], 1, tl.int64))
+                    if slot < CAPACITY:
+                        tl.store(OUT + 3 * slot, e)
+                        tl.store(OUT + 3 * slot + 1, tl.load(NEAR_RANK + start + pick))
+                        tl.store(OUT + 3 * slot + 2, tl.load(RANK + place))
+            free = free & other
+            todo = todo & other & ~cover
+            steps_left -= 1
+            live = tl.max(todo.to(tl.int32), 0) > 0
+            if not EXACT:
+                if (steps_left == 0) & (tl.sum(todo.to(tl.int32), 0) > MOST):
+                    tl.store(FACES + 2 * e, -3)
+                    live = False

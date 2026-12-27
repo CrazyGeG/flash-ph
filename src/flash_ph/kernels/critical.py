@@ -8,6 +8,7 @@ from __future__ import annotations
 import triton
 import triton.language as tl
 
+from flash_ph.kernels.late import least
 from flash_ph.kernels.tiles import locate, lower_bound
 
 # The rank of a pair that is no edge.
@@ -21,34 +22,6 @@ def _rank(TABLE, SIDES, PTR, NBR, RANK, blocks, steps, y, x, valid, LOOKUP: tl.c
     """Rank of the edge xy, or 2**31 - 1."""
     at, hit = locate(TABLE, SIDES, PTR, NBR, blocks, steps, y, x, valid, LOOKUP)
     return tl.load(RANK + at, hit, _NONE)
-
-
-@triton.jit
-def closes_triangle(
-    EDGES, PLACE, I, J, NEAR, NEAR_RANK, TABLE, SIDES, PTR, NBR, RANK, blocks, steps,
-    OUT, count, BLOCK: tl.constexpr, LOOKUP: tl.constexpr,
-):
-    """Whether the link of each edge has a vertex. Tries close neighbours of one end first."""
-    index = tl.program_id(0) * BLOCK + tl.arange(0, BLOCK)
-    valid = index < count
-    e = tl.load(EDGES + index, valid, 0)
-    place = tl.load(PLACE + e, valid, 0)
-    a = tl.load(I + place, valid, 0)
-    b = tl.load(J + place, valid, 0)
-    swap = tl.load(PTR + b + 1) - tl.load(PTR + b) < tl.load(PTR + a + 1) - tl.load(PTR + a)
-    y = tl.where(swap, a, b)
-    at = tl.load(PTR + tl.where(swap, b, a))
-    found = tl.full((BLOCK,), False, tl.int1)
-    # The list has e itself at the latest.
-    live = valid & (tl.load(NEAR_RANK + at, valid, 0) < e)
-    while tl.sum(live.to(tl.int32), 0) > 0:
-        x = tl.load(NEAR + at, live, 0)
-        rank = _rank(TABLE, SIDES, PTR, NBR, RANK, blocks, steps, y, x, live, LOOKUP)
-        found = found | (live & (rank < e))
-        at = at + 1
-        live = live & ~found
-        live = live & (tl.load(NEAR_RANK + at, live, 0) < e)
-    tl.store(OUT + index, found.to(tl.int8), valid)
 
 
 @triton.jit
@@ -79,42 +52,6 @@ def _products(X, a, x, on, b, y, use, n, d):
 
 
 @triton.jit
-def nearby_members(
-    X, NEAR, NEAR_RANK, PTR, steps, LEFT, COUNT, CAPACITY, n, d, begin, end, margin, short,
-):
-    """List the edges whose link has no certain member among the nearest points.
-
-    One program takes a point a and 32 edges ab with b > a at a time, and tests the
-    32 nearest neighbours of a like ``central_links``.
-    """
-    a = tl.program_id(0)
-    lane = tl.arange(0, 32)
-    # Positions next to the end of the longest lists exceed int32 by a few lanes.
-    start = tl.load(PTR + a).to(tl.int64)
-    stop = tl.load(PTR + a + 1).to(tl.int64)
-    on = start + lane < stop
-    x = tl.load(NEAR + start + lane, on, 0)
-    to_a = tl.load(NEAR_RANK + start + lane, on, _NONE)
-    at = lower_bound(NEAR_RANK, start, stop, begin, steps)
-    stop = lower_bound(NEAR_RANK, start, stop, end, steps)
-    while at < stop:
-        e = tl.load(NEAR_RANK + at + lane, at + lane < stop, -1)
-        b = tl.load(NEAR + at + lane, at + lane < stop, 0)
-        mine = (e >= 0) & (b > a)
-        half = _squares(X, a, b, mine, n, d)
-        with_b, _, own = _products(X, a, x, on, b, b, mine, n, d)
-        member = (to_a[:, None] < e[None, :]) & (with_b - own > (half * margin)[None, :])
-        closed = (tl.max(member.to(tl.int32), 0) > 0) & (half >= short)
-        left = mine & ~closed
-        one = left.to(tl.int64)
-        found = tl.sum(one, 0)
-        if found > 0:
-            slot = tl.atomic_add(COUNT, found) + tl.cumsum(one, 0) - 1
-            tl.store(LEFT + slot, e, left & (slot < CAPACITY))
-        at += 32
-
-
-@triton.jit
 def central_links(
     X, NEAR, NEAR_RANK, TABLE, SIDES, PTR, NBR, RANK, blocks, steps,
     FACES, LEFT, COUNT, CAPACITY, n, d, begin, end, margin, short,
@@ -127,9 +64,10 @@ def central_links(
     follow each other in the list by index, those of few ranks in the other one.
 
     A float32 comparison is certain if it is off by more than ``margin`` times
-    |ab|^2 / 2. Edges with |ab|^2 / 2 below ``short`` are left open. A link without a possible member is empty. If one certain member,
-    the closest to the middle of ab, is certainly joined to all other possible
-    ones, the link is connected. FACES gets its edges to a and b, or -1.
+    |ab|^2 / 2. Edges with |ab|^2 / 2 below ``short`` are left open. A link without
+    a possible member is empty. If one certain member, the closest to the middle of
+    ab, is certainly joined to all other possible ones, the link is connected.
+    FACES gets its edges to a and b, or -1.
     Other edges go to LEFT as rows (rank, a, b, size), like those of ``orient``.
     """
     a = tl.program_id(0)
@@ -237,41 +175,39 @@ def link_components(
     b = tl.load(row + 2)
     lane = tl.arange(0, WIDTH)
     valid = lane < tl.load(row + 3)
-    at = tl.load(PTR + tl.load(row + 1)) + lane
-    x = tl.load(NEAR + at, valid, -1)
-    to_a = tl.load(NEAR_RANK + at, valid, _NONE)
+    start = tl.load(PTR + tl.load(row + 1))
+    x = tl.load(NEAR + start + lane, valid, 0)
     to_b = _rank(TABLE, SIDES, PTR, NBR, RANK, blocks, steps, b, x, valid, LOOKUP)
-    member = valid & (to_b < e)
-    later = tl.where(member, tl.maximum(to_a, to_b), _NONE)
-    best = tl.min(later, 0)
-    some = best < _NONE
-    root = member & (later == best)
-    tl.store(FACES + 2 * e, tl.where(some, tl.sum(tl.where(root, to_a, 0), 0), -1))
-    tl.store(FACES + 2 * e + 1, tl.where(some, tl.sum(tl.where(root, to_b, 0), 0), -1))
+    todo = valid & (to_b < e)
+    later = tl.maximum(tl.load(NEAR_RANK + start + lane, valid, 0), to_b)
+    pick, some, _ = least(later.to(tl.float32, bitcast=True), lane, todo, todo)
+    y = tl.load(NEAR + start + pick, some, 0)
+    tl.store(FACES + 2 * e, tl.load(NEAR_RANK + start + pick, some, -1))
+    face = _rank(TABLE, SIDES, PTR, NBR, RANK, blocks, steps, b, y, some, LOOKUP)
+    tl.store(FACES + 2 * e + 1, tl.where(some, face, -1))
 
     # Visit reached vertices first. If none is left, the rest of the link is
     # not connected to them.
-    front = root
-    todo = member & ~root
-    live = tl.sum(todo.to(tl.int32), 0) > 0
+    front = todo & (lane == pick)
+    todo = todo & (lane != pick)
+    live = tl.max(todo.to(tl.int32), 0) > 0
     while live:
-        order = tl.where(front, lane, tl.where(todo, WIDTH + lane, 2 * WIDTH))
-        pick = tl.min(order, 0)
-        here = lane == (pick % WIDTH)
-        if pick >= WIDTH:
+        order = tl.where(front, lane, WIDTH + lane)
+        pick, reached, _ = least(order.to(tl.float32, bitcast=True), lane, front | todo, front)
+        y = tl.load(NEAR + start + pick)
+        if ~reached:
             slot = tl.atomic_add(COUNT, tl.full([], 1, tl.int64))
             if slot < CAPACITY:
                 tl.store(OUT + 3 * slot, e)
-                tl.store(OUT + 3 * slot + 1, tl.sum(tl.where(here, to_a, 0), 0))
-                tl.store(OUT + 3 * slot + 2, tl.sum(tl.where(here, to_b, 0), 0))
-        todo = todo & ~here
-        front = front & ~here
-        y = tl.sum(tl.where(here, x, 0), 0)
+                tl.store(OUT + 3 * slot + 1, tl.load(NEAR_RANK + start + pick))
+                tl.store(OUT + 3 * slot + 2, _rank(
+                    TABLE, SIDES, PTR, NBR, RANK, blocks, steps, b, y, True, LOOKUP))
+        todo = todo & (lane != pick)
+        front = front & (lane != pick)
         rank = _rank(TABLE, SIDES, PTR, NBR, RANK, blocks, steps, y, x, todo, LOOKUP)
-        reached = todo & (rank < e)
-        front = front | reached
-        todo = todo & ~reached
-        live = tl.sum(todo.to(tl.int32), 0) > 0
+        front = front | (todo & (rank < e))
+        todo = todo & ~front
+        live = tl.max(todo.to(tl.int32), 0) > 0
 
 
 @triton.jit
@@ -371,58 +307,3 @@ def connected_links(
             ok = ~left
     tl.store(FACES + 2 * e, tl.where(ok, tl.load(RANKS + a * N + y), -2))
     tl.store(FACES + 2 * e + 1, tl.where(ok, tl.load(RANKS + b * N + y), -2))
-
-
-@triton.jit
-def open_candidates(
-    M, OUT, COUNT, GAVE_UP, CAPACITY, N, least, WIDTH: tl.constexpr, TRIES: tl.constexpr,
-):
-    """Find pairs ab of length at least ``least`` that may have an empty link.
-
-    Edges of equal length keep the order of the tiles. Among those at one point,
-    this is the order of their other ends.
-
-    One program per point a. It takes the nearest point b that is left, the first
-    one of several, and drops every c for which edge bc comes before ac. Edge ab
-    does so as well, which puts b into the link of ac. All pairs with an empty link
-    are taken at both ends, and written for a < b. GAVE_UP is set if some point
-    needs more than TRIES steps.
-    """
-    a = tl.program_id(0)
-    lane = tl.arange(0, WIDTH)
-    on = lane < N
-    row = tl.load(M + a * N + lane, on, float("inf"))
-    left = (row >= least) & (row < float("inf"))
-    tries = 0
-    live = tl.sum(left.to(tl.int32), 0) > 0
-    while live:
-        nearest = tl.min(tl.where(left, row, float("inf")), 0)
-        b = tl.min(tl.where(left & (row == nearest), lane, WIDTH), 0)
-        if b > a:
-            slot = tl.atomic_add(COUNT, 1, sem="relaxed")
-            if slot < CAPACITY:
-                tl.store(OUT + 2 * slot, a)
-                tl.store(OUT + 2 * slot + 1, b)
-        other = tl.load(M + b * N + lane, on, float("inf"))
-        left = left & (lane != b) & ~((other < row) | ((other == row) & (b < a)))
-        tries = tries + 1
-        more = tl.sum(left.to(tl.int32), 0) > 0
-        live = more & (tries < TRIES)
-    if tl.sum(left.to(tl.int32), 0) > 0:
-        tl.store(GAVE_UP, 1)
-
-
-@triton.jit
-def has_link(M, PAIRS, OUT, N, WIDTH: tl.constexpr):
-    """Whether the link of each pair ab has a point x: edges ax and bx come before ab."""
-    pair = tl.program_id(0)
-    a = tl.load(PAIRS + 2 * pair)
-    b = tl.load(PAIRS + 2 * pair + 1)
-    lane = tl.arange(0, WIDTH)
-    on = lane < N
-    length = tl.load(M + a * N + b)
-    to_a = tl.load(M + a * N + lane, on, float("inf"))
-    to_b = tl.load(M + b * N + lane, on, float("inf"))
-    inside = (to_a < length) | ((to_a == length) & (lane < b))
-    inside = inside & ((to_b < length) | ((to_b == length) & (lane < a)))
-    tl.store(OUT + pair, tl.sum(inside.to(tl.int32), 0))

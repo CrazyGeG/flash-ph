@@ -15,7 +15,7 @@ from torch import Tensor
 from flash_ph.rips import (
     RipsFiltration, _as_points, _validate_cutoff, rips_filtration, sorted_edges,
 )
-from flash_ph.boruvka import gpu_boruvka_mst, spanning_forest
+from flash_ph.boruvka import spanning_forest
 
 _VERTEX_PACK_BITS = 16
 _VALID_BACKENDS = ("auto", "gpu", "giotto")
@@ -216,17 +216,18 @@ def rips_persistence(
             for _ in range(max_dim)
         ]
 
+    if device.type == "cuda" and max_dim <= 1 and backend == "auto":
+        from flash_ph.rips_h1 import rips_h1
+
+        with torch.cuda.device(device):
+            try:
+                return rips_h1(points, max_edge_length, max_dim)
+            except torch.cuda.OutOfMemoryError as error:
+                raise MemoryError("Rips diagrams need more memory, please set a cutoff") from error
+
     if max_dim == 0:
         edge_i, edge_j, dist = sorted_edges(points, max_edge_length)
         return [_h0_diagram(dist[spanning_forest(edge_i, edge_j, n)], n)]
-
-    if device.type == "cuda" and max_dim == 1 and backend == "auto":
-        from flash_ph.rips_h1 import rips_h0_h1
-
-        with torch.cuda.device(device):
-            found = rips_h0_h1(points, max_edge_length)
-        if found:
-            return [_h0_diagram(found[0], n), _sort_diagram(found[1])]
 
     filt = rips_filtration(points, max_edge_length)
     mst_idx = spanning_forest(filt.edge_i, filt.edge_j, n)
@@ -269,14 +270,11 @@ def rips_persistence_pairs(
         with torch.cuda.device(device):
             return persistence_pairs(filt, max_dim)
 
-    mst_idx = gpu_boruvka_mst(
-        filt.edge_i, filt.edge_j,
-        torch.arange(filt.edge_i.numel(), dtype=torch.int32, device=device), filt.n,
-    )[0]
+    mst_idx = spanning_forest(filt.edge_i, filt.edge_j, filt.n)
 
     from flash_ph._numba_utils import _mst_persistence_deaths
 
-    mst_edges = _edge_vertices(filt, mst_idx.sort().values).cpu().numpy()
+    mst_edges = _edge_vertices(filt, mst_idx).cpu().numpy()
     deaths = _mst_persistence_deaths(mst_edges, filt.n)
     births = torch.arange(filt.n, dtype=torch.int32, device=device)
     result = [SimplexPairs(births[:, None], torch.from_numpy(deaths).to(device))]

@@ -6,7 +6,7 @@ import numpy as np
 import pytest
 import torch
 
-from flash_ph.boruvka import gpu_boruvka_mst
+from flash_ph.boruvka import spanning_forest
 from flash_ph.gpu_reduction import reduce_with_basis
 from flash_ph.rips import rips_filtration
 from flash_ph.testing.test_decomposition import _reference
@@ -60,8 +60,7 @@ def test_gpu_identity_and_interval_parity(device, dim, monkeypatch):
         order, values, _, pairs, apparent = _reference(points, threshold, dim)
         diameter = dict(zip(order, values))
         f = rips_filtration(points.to(device), threshold)
-        ranks = torch.arange(len(f.edge_i), dtype=torch.int32, device=device)
-        mst, _ = gpu_boruvka_mst(f.edge_i, f.edge_j, ranks, f.n)
+        mst = spanning_forest(f.edge_i, f.edge_j, f.n)
         full = gpu.persistence_pairs(f, dim)
         subset = gpu.higher(f, dim)
         intervals = gpu.higher(f, dim, mst, intervals=True)
@@ -135,7 +134,7 @@ def test_gpu_public_dispatch(monkeypatch):
 
     monkeypatch.setattr("flash_ph.persistence._rips_h1h2_giotto", unexpected)
     monkeypatch.setattr("flash_ph.decomposition._cliques", unexpected)
-    monkeypatch.setattr("flash_ph.rips_h1.rips_h0_h1", unexpected)
+    monkeypatch.setattr("flash_ph.rips_h1.rips_h1", unexpected)
     points = torch.cat([torch.eye(3), -torch.eye(3)]).cuda()
     obj = RipsComplex(points, 1.5)
     obj.compute_persistence(max_dim=2, backend="gpu")
@@ -314,8 +313,7 @@ def test_diagrams_skip_triangle_table(device, width, monkeypatch):
         order, values, _, expected, _ = _reference(pts, cutoff, 2)
         diam = dict(zip(order, values))
         f = rips_filtration(pts.to(device), cutoff)
-        ranks = torch.arange(len(f.edge_i), device=device, dtype=torch.int32)
-        mst, _ = gpu_boruvka_mst(f.edge_i, f.edge_j, ranks, f.n)
+        mst = spanning_forest(f.edge_i, f.edge_j, f.n)
         actual = gpu.higher(f, 2, mst, intervals=True)
         for bars, pairs in zip(actual, expected[1:]):
             ref = [(diam[b], diam.get(d, float("inf"))) for b, d in pairs.items()

@@ -338,6 +338,21 @@ def locate(TABLE, SIDES, PTR, NBR, blocks, steps, y, x, valid, LOOKUP: tl.conste
 
 
 @triton.jit
+def pair_ranks(
+    I, J, OUT, TABLE, SIDES, PTR, NBR, RANK, blocks, steps, count, edges,
+    BLOCK: tl.constexpr, LOOKUP: tl.constexpr,
+):
+    """Ranks of listed pairs in the graph, or -1 for those that are no edges."""
+    index = tl.program_id(0) * BLOCK + tl.arange(0, BLOCK)
+    valid = index < count
+    i = tl.load(I + index, valid, 0)
+    j = tl.load(J + index, valid, 0)
+    at, hit = locate(TABLE, SIDES, PTR, NBR, blocks, steps, i, j, valid, LOOKUP)
+    rank = tl.load(RANK + at, hit, -1)
+    tl.store(OUT + index, tl.where(rank < edges, rank, -1), valid)
+
+
+@triton.jit
 def sort_rows(ROWS, PTR, VERTEX, VERTEX_RANK, NEAR, NEAR_RANK, EARLIER, WIDTH: tl.constexpr):
     """Sort one neighbour list per program by rank, in registers.
 

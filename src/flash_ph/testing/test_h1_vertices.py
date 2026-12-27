@@ -21,7 +21,7 @@ def test_isolated_vertices_are_not_passed_to_giotto(monkeypatch, device):
     reduce = gph.ripser_parallel
     monkeypatch.setattr(gph, "ripser_parallel",
                         lambda dm, **k: sizes.append(dm.shape[0]) or reduce(dm, **k))
-    h0, h1, h2 = rips_persistence(x, 1.2, max_dim=2)
+    h0, h1, h2 = rips_persistence(x, 1.2, max_dim=2, backend="giotto")
     assert sizes == [4]
     assert h1.tolist() == [[1.0, math.inf]] and len(h2) == 0
     assert len(h0) == 44

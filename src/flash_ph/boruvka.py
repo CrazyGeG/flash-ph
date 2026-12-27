@@ -1,105 +1,59 @@
-"""GPU-parallel Borůvka MST for H0 persistent homology.
-
-Uses scatter_reduce for per-component minimum edge selection.
-Works with integer edge_rank (position in sorted edge list) as weights,
-ensuring consistency with filtration ordering used in H1.
-
-Component IDs are root vertex indices (comp[root] == root), which
-ensures pointer-jumping merges work correctly.
-"""
+"""Minimum spanning forests for H0, and the pairs of points and edges."""
 from __future__ import annotations
 
 import torch
 from torch import Tensor
+import triton
 
+from flash_ph.kernels import gradient as kernels
 
-# Below this many edges, copying them to the host beats Boruvka's device syncs.
-_HOST_EDGES = 1 << 19
+# From so many edges on, the graphics card is faster than one CPU thread, if there are
+# also many points or even more edges.
+_EDGES = 32_000, 200_000
+_POINTS = 4096
+_BLOCK = 256
 
 
 def spanning_forest(edge_i: Tensor, edge_j: Tensor, n: int) -> Tensor:
     """Sorted int64 ranks of the minimum spanning forest of rank-ordered edges."""
-    E = edge_i.numel()
-    if edge_i.is_cuda and E > _HOST_EDGES:
-        ranks = torch.arange(E, dtype=torch.int32, device=edge_i.device)
-        return gpu_boruvka_mst(edge_i, edge_j, ranks, n)[0]
+    E = len(edge_i)
+    if edge_i.is_cuda and E >= _EDGES[0] and (n >= _POINTS or E >= _EDGES[1]):
+        with torch.cuda.device(edge_i.device):
+            joins = _boruvka(edge_i.contiguous(), edge_j.contiguous(), n)
+        if joins is not None:
+            return joins
     from flash_ph._numba_utils import _spanning_forest
 
     ends = torch.stack((edge_i, edge_j)).cpu().numpy()
     return torch.from_numpy(_spanning_forest(ends[0], ends[1], n)).to(edge_i.device)
 
 
-def gpu_boruvka_mst(
-    edge_i: Tensor,
-    edge_j: Tensor,
-    edge_rank: Tensor,
-    n: int,
-) -> tuple[Tensor, Tensor]:
-    """GPU-parallel Borůvka MST using scatter_reduce.
+def _boruvka(i: Tensor, j: Tensor, n: int) -> Tensor | None:
+    """In each round, all components join along their first edges to others.
 
-    Parameters
-    ----------
-    edge_i, edge_j : (E,) int32
-        Edge endpoints (i < j), sorted by filtration.
-    edge_rank : (E,) int32
-        Edge ranks (= position in sorted edge list).
-    n : int
-        Number of vertices.
-
-    Returns
-    -------
-    mst_edge_indices : (K,) int64
-        Indices into the sorted edge list for MST edges.
-    final_comp : (n,) int64
-        Final component labels (root vertex indices).
+    None if a component would be reached along very many edges.
     """
-    device = edge_i.device
-    SENTINEL = torch.iinfo(torch.int64).max
-
-    # comp[v] = root vertex of v's component (initially each vertex is its own root)
-    comp = torch.arange(n, dtype=torch.int64, device=device)
-    mst_parts: list[Tensor] = []
-
-    components = n
-    while components > 1:
-        # Each component nominates its lightest crossing edge.
-        comp_u = comp[edge_i.long()]
-        comp_v = comp[edge_j.long()]
-        crossing = comp_u != comp_v
-        cross_idx = crossing.nonzero(as_tuple=True)[0]
-
-        if cross_idx.numel() == 0:
-            break
-
-        # Key = edge_rank (int64)
-        key = edge_rank[cross_idx].to(torch.int64)
-
-        # Both endpoints claim lightest for their component
-        all_comp = torch.cat([comp_u[cross_idx], comp_v[cross_idx]])
-        all_key = torch.cat([key, key])
-
-        # scatter_reduce 'amin' — dense array of size n since comp IDs are vertex indices
-        min_key = torch.full((n,), SENTINEL, dtype=torch.int64, device=device)
-        min_key.scatter_reduce_(0, all_comp, all_key, reduce="amin",
-                                include_self=True)
-
-        # Collect unique selected edge ranks
-        valid = min_key < SENTINEL
-        selected_ranks = min_key[valid]
-        selected = selected_ranks.unique()
-        mst_parts.append(selected)
-
-        # With unique ranks the selected edges form a forest. Contract
-        # all of them before counting mergers or selecting the next batch.
-        comp = _merge_roots(comp, comp_u[selected], comp_v[selected])
-        components -= len(selected)
-
-    if mst_parts:
-        mst_edge_indices = torch.cat(mst_parts).sort().values
-    else:
-        mst_edge_indices = torch.empty(0, dtype=torch.int64, device=device)
-
-    return mst_edge_indices, comp
+    component = torch.arange(n, device=i.device, dtype=torch.int32)
+    out = torch.empty_like(component)
+    best = i.new_full((n,), torch.iinfo(torch.int64).max, dtype=torch.int64)
+    other = torch.empty_like(best)
+    status = i.new_zeros(32)
+    joins = i.new_zeros(len(i), dtype=torch.bool)
+    # The least size of a component that is not complete doubles in each round.
+    last = max(1, n.bit_length() - 1)
+    for step in range(1, last + 1):
+        kernels.choose_edges[(triton.cdiv(len(i), _BLOCK),)](
+            i, j, component, best, status, len(i), step, BLOCK=_BLOCK)
+        kernels.join_components[(triton.cdiv(n, _BLOCK),)](
+            component, best, other, out, joins, status, n, BLOCK=_BLOCK)
+        component, out, best, other = out, component, other, best
+        if step in (7, 10, last):
+            long, *active = status.tolist()
+            if long:
+                return None
+            if not active[step - 1]:
+                break
+    return joins.nonzero()[:, 0]
 
 
 def _merge_roots(parent: Tensor, u: Tensor, v: Tensor) -> Tensor:

@@ -4,7 +4,7 @@ from __future__ import annotations
 import torch
 
 from flash_ph._limits import H2_TILE_ROWS as _TILE_ROWS
-from flash_ph.boruvka import forest_death_ranks, gpu_boruvka_mst
+from flash_ph.boruvka import forest_death_ranks, spanning_forest
 from flash_ph.gpu_reduction import reduce_pairs, reduced_batches
 from flash_ph.kernels.implicit import apparent_tets
 from flash_ph.kernels.link_components import component_batches
@@ -277,8 +277,7 @@ def higher(filt, max_dim, mst=None, *, intervals=False):
 
 
 def persistence_pairs(filt, max_dim):
-    ranks = torch.arange(len(filt.edge_i), dtype=torch.int32, device=filt.edge_i.device)
-    mst, _ = gpu_boruvka_mst(filt.edge_i, filt.edge_j, ranks, filt.n)
+    mst = spanning_forest(filt.edge_i, filt.edge_j, filt.n)
     deaths = forest_death_ranks(filt.edge_i, filt.edge_j, mst, filt.n)
     vertices = torch.arange(filt.n, dtype=torch.int32, device=mst.device)
     edges = filt.edge_i.new_full((filt.n, 2), -1)

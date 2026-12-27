@@ -215,7 +215,7 @@ quadratically. Neither the diagram API nor pair queries pay for this export.
 - **Output format**: list of `(K, 2)` float32 tensors of `(birth, death)` pairs. Essential features have `death = inf`.
 - **Inputs** must be real, finite NumPy arrays or PyTorch tensors of shape `(n, d)` with `d >= 1`. Coordinates are converted to float32 before distance calculations. Center large-offset float64 coordinates before conversion if float32 would round distinct points together. NumPy inputs move to CUDA when available.
 - **Autograd** is disabled for persistence queries. Tensors with `requires_grad=True` are accepted and the returned diagrams are detached.
-- **Cutoffs** accept nonnegative values, including positive infinity, and are compared with lengths in float64. A length just below the cutoff can equal it after rounding to float32. Lengths beyond the float32 range raise `OverflowError`. The threshold helpers use direct differences within each distance tile to reduce cancellation at large coordinate offsets.
+- **Cutoffs** accept nonnegative values, including positive infinity, and are compared with lengths in float64. A length just below the cutoff can equal it after rounding to float32. Lengths beyond the float32 range raise `OverflowError`. The threshold helpers retain float64 through their distance reductions, independently of the default PyTorch dtype.
 - **GPU (CUDA) required** for speed. CPU fallback is available but not the target use case.
 
 ## Choosing `max_edge_length`
@@ -225,7 +225,9 @@ helps if loops or voids die much later than most others, if there are outliers a
 with more than 64 coordinates, and for all other backends. Two built-in strategies:
 
 - **`auto_threshold(pts, k=20, percentile=95)`** -- returns the 95th percentile of k-nearest-neighbor distances. Keeps the Rips graph sparse; recommended for d > 3 where distance concentration makes the full complex unnecessary.
-- **`enclosing_radius(pts)`** -- returns min_x max_y d(x, y). With the strict cutoff, use a threshold above this value to include features dying at the radius. Subsampling gives only an estimate.
+- **`enclosing_radius(pts)`** -- returns min_x max_y d(x, y). With a strict cutoff, use a threshold above this value to include deaths at the radius. Subsampling gives only an estimate.
+
+Both helpers return distances. An edge exactly at the cutoff is excluded. For example, on the corners of a unit square, `auto_threshold(pts, k=1)` returns 1. Use `math.nextafter(1.0, math.inf)` to include all four sides. For a full diagram, use `math.inf` when feasible.
 
 In high dimensions, pairwise distances concentrate around their mean, so `auto_threshold` with moderate k usually keeps memory and runtime manageable. Classes that live on at the cutoff have infinite death.
 

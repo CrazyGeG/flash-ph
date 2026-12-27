@@ -58,6 +58,8 @@ def auto_threshold(
     like the Clifford torus (H1 features die at ~1.23, H2 at ~1.28), use
     ``k >= 50`` or ``enclosing_radius()`` to ensure the threshold is large
     enough to detect all homological features.
+    The Rips cutoff is strict. To include distances equal to the returned
+    percentile, use math.nextafter(value, math.inf).
     """
     pts = _as_points(points)
     if math.isnan(percentile):
@@ -80,8 +82,7 @@ def auto_threshold(
     knn_dists = _tiled_knn(pts, k)
 
     # Return percentile of k-th NN distances
-    p = float(torch.quantile(knn_dists, percentile / 100.0).item())
-    return p
+    return float(torch.quantile(knn_dists, percentile / 100.0).item())
 
 
 @torch.no_grad()
@@ -132,70 +133,54 @@ def _tile_distances(x: Tensor, y: Tensor) -> Tensor:
     # Float64 matches the filtration and keeps extreme scales in range.
     return torch.cdist(
         x.double(), y.double(), compute_mode="donot_use_mm_for_euclid_dist",
-    ).float()
+    )
 
 
 def _tiled_knn(pts: Tensor, k: int, tile: int = 4096) -> Tensor:
     """Compute k-th nearest neighbor distance per point via tiled cdist.
 
-    Tiles both dimensions so peak memory is O(tile^2) instead of O(n*tile).
-    Each query chunk maintains a running top-k heap across target chunks.
+    Workspace is O(tile^2 + tile * min(k, n-k)) plus the n outputs.
+    Each query block maintains its own running candidates across target blocks.
     Returns (n,) tensor of k-th NN Euclidean distances.
     """
     n = pts.shape[0]
-    device = pts.device
-    # Per-point running top-k: store k smallest distances seen so far
-    # Initialize with inf so any real distance replaces them
-    topk_buf = torch.full((n, k), float('inf'), device=device)
-
-    for i_start in range(0, n, tile):
-        i_end = min(i_start + tile, n)
-        qi = pts[i_start:i_end]  # (qi_size, d)
-
-        for j_start in range(0, n, tile):
-            j_end = min(j_start + tile, n)
-            tj = pts[j_start:j_end]  # (tj_size, d)
-
-            dist = _tile_distances(qi, tj)
-
-            # Query and target tiles use the same partition.
-            if i_start == j_start:
-                dist.fill_diagonal_(float('inf'))
-
-            # Take top-k from this tile, then merge with running top-k.
-            # topk on (tile, tile) → (tile, k) is a partial sort,
-            # then merge (tile, 2k) instead of (tile, k+tile).
-            tj_size = j_end - j_start
-            k_tile = min(k, tj_size)
-            tile_topk, _ = dist.topk(k_tile, dim=1, largest=False)  # (qi_size, k_tile)
-            cur_topk = topk_buf[i_start:i_end]  # (qi_size, k)
-            combined = torch.cat([cur_topk, tile_topk], dim=1)  # (qi_size, k + k_tile)
-            new_topk, _ = combined.topk(k, dim=1, largest=False)
-            topk_buf[i_start:i_end] = new_topk
-
-    # k-th NN distance is the largest in each point's top-k
-    return topk_buf[:, -1]
+    kth = pts.new_empty(n, dtype=torch.float64)
+    # When k is large, keep the n-k farthest of the n-1 other points.
+    largest = k > n - k
+    width = n - k if largest else k
+    pad = -math.inf if largest else math.inf
+    for i in range(0, n, tile):
+        query = pts[i:i + tile]
+        best = None
+        for j in range(0, n, tile):
+            dist = _tile_distances(query, pts[j:j + tile])
+            if i == j:
+                dist.fill_diagonal_(pad)
+            part = dist.topk(min(width, dist.size(1)), dim=1,
+                             largest=largest, sorted=False).values
+            del dist
+            if best is None:
+                best = part
+            else:
+                merged = torch.cat((best, part), 1)
+                best = merged.topk(min(width, merged.size(1)), dim=1,
+                                   largest=largest, sorted=False).values
+                del merged
+        kth[i:i + tile] = best.amin(1) if largest else best.amax(1)
+    return kth
 
 
 def _tiled_enclosing_radius(pts: Tensor, tile: int = 4096) -> float:
-    """Compute min_x max_y d(x, y) via doubly-tiled cdist.
-
-    Peak memory is O(tile^2) instead of O(n*tile).
-    """
-    n = pts.shape[0]
-    device = pts.device
-    max_dists = torch.zeros(n, device=device)
-
-    for j_start in range(0, n, tile):
-        j_end = min(j_start + tile, n)
-        chunk = pts[j_start:j_end]
-        # Tile the query dimension too for very large n
-        for i_start in range(0, n, tile):
-            i_end = min(i_start + tile, n)
-            dist = _tile_distances(pts[i_start:i_end], chunk)  # (i_tile, j_tile)
-            tile_max, _ = dist.max(dim=1)
-            max_dists[i_start:i_end] = torch.maximum(
-                max_dists[i_start:i_end], tile_max,
-            )
-
-    return float(max_dists.min().item())
+    """Compute min_x max_y d(x, y) using each off-diagonal tile once."""
+    n = len(pts)
+    max_dists = pts.new_zeros(n, dtype=torch.float64)
+    for i in range(0, n, tile):
+        a = slice(i, i + tile)
+        for j in range(i, n, tile):
+            b = slice(j, j + tile)
+            dist = _tile_distances(pts[a], pts[b])
+            max_dists[a] = torch.maximum(max_dists[a], dist.amax(1))
+            if i != j:
+                max_dists[b] = torch.maximum(max_dists[b], dist.amax(0))
+            del dist
+    return float(max_dists.amin().item())

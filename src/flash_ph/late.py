@@ -33,10 +33,12 @@ MOST_TRIANGLES = 1 << 25
 # Steps of 32 near neighbours and of 32 points of a sample that look for owners of needed
 # triangles.
 _STEPS = 2, 1
+# Points with fewer neighbours in the graph also get some from both sides on the Z-curve.
+_NEAR = 32
 # Points per block in the scans.
 _SIZE = 128
-# Squares scaled to at most 1 lose digits below the first number. Those of coordinates
-# above the second one could overflow.
+# Scaled squares below the first number lose digits. Those of coordinates above the second
+# one could overflow.
 _FLOOR = 2.0 ** -80
 _LARGEST = 2.0 ** 55
 
@@ -45,7 +47,7 @@ class TooMany(MemoryError):
     """A search would take too long or too much memory, or float32 is too coarse for it."""
 
     def __init__(self):
-        super().__init__("too many simplices are needed, please set a cutoff")
+        super().__init__("Too many simplices are needed, please set a smaller cutoff")
 
 
 def coordinate_error(d: int) -> float:
@@ -77,10 +79,12 @@ class Late:
     def __init__(self, kind, points: Tensor, cutoff: float):
         self.kind, self.points = kind, points
         self.n, self.d = points.shape
-        reach = max(math.sqrt(cutoff), 2.0 ** -149)
+        # A cutoff becomes about 1, or else the largest coordinate 2**25. Then all squared
+        # lengths of interest are below 1e18.
+        reach = float(points.abs().max()) * 2.0 ** -25 if cutoff == math.inf else math.sqrt(cutoff)
+        reach = max(reach, 2.0 ** -118)
         self.x, *_ = edges.screened(points, reach)
-        largest = float(points.abs().max())
-        self.scale = 2.0 ** -math.frexp(reach if cutoff < math.inf else largest)[1]
+        self.scale = 2.0 ** -math.frexp(reach)[1]
         self.error = coordinate_error(self.d)
         # Relative margin of sums of squares and balls.
         self.margin = max(1e-5, 8 * (self.d + 4) * 2.0 ** -24)
@@ -138,6 +142,31 @@ class Late:
         """A number for each pair, whatever the order of its ends."""
         return torch.minimum(i, j).long() * self.n + torch.maximum(i, j)
 
+    def _near(self, graph) -> tuple[Tensor, Tensor, Tensor]:
+        """Near points of each one, and where its list starts and stops.
+
+        They are the neighbours in the graph. Points in sparse parts have few, and any point
+        that is not far away serves the tests.
+        """
+        start, stop = graph.ptr[:-1], graph.ptr[1:]
+        few, size = (stop - start < _NEAR).nonzero()[:, 0], 3 * _NEAR
+        if not len(few) or not len(graph.near) or len(graph.near) + size * len(few) >= 1 << 31:
+            return graph.near, start, stop
+        lane, lists = torch.arange(_NEAR, device=few.device), [graph.near]
+        for p in few.split(max(1, (1 << 27) // (size * self.d))):
+            at = start[p, None] + lane
+            listed = torch.where(at < stop[p, None], graph.near[at.clamp_max(len(graph.near) - 1)], -1)
+            around = p[:, None] + torch.cat((-1 - lane, 1 + lane))
+            around = torch.where(around < self.n, around, -1)
+            points = torch.cat((listed, around), 1)
+            square = (self.x[:, points.clamp_min(0)] - self.x[:, p, None]).square().sum(0)
+            points = points.gather(1, square.masked_fill(points < 0, math.inf).argsort(1))
+            lists.append(points.flatten().int())
+        start, stop, near = start.clone(), stop.clone(), torch.cat(lists)
+        start[few] = (len(graph.near) + size * torch.arange(len(few), device=few.device)).int()
+        stop[few] = start[few] + (near[len(graph.near):].view(-1, size) >= 0).sum(1).int()
+        return near, start, stop
+
     def _cut(self) -> float:
         return min(self.cutoff * self.scale ** 2, 1e18) if self.kind.capped else 1e30
 
@@ -158,7 +187,7 @@ class Late:
         reach = (math.sqrt(limit) * self.scale * (1 - self.error),
                  math.sqrt(self.end) * (1 + self.error))
         rules = dict(OWNER=owner, LUNE=self.kind.lune, num_warps=1)
-        near = graph.near, graph.ptr, n, self.d, self.error, self.kind.most
+        near = *self._near(graph), n, self.d, self.error, self.kind.most
 
         def listed(kernel, items, *args, room, **options):
             """Rows that programs for some items append."""

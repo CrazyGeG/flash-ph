@@ -1,17 +1,20 @@
 """Edges and triangles of Čech filtrations, against their definition, and extreme inputs."""
 from fractions import Fraction
-from itertools import combinations
+from itertools import combinations, permutations
 import math
 
 import numpy as np
 import pytest
 import torch
+import triton
+import triton.language as tl
 
 from flash_ph import cech, cech_persistence, edges, h1, rips_persistence
 from flash_ph.cech import Cech
 from flash_ph.edges import pair_squares
+from flash_ph.kernels.late import ball_value
 from flash_ph.late import Late
-from flash_ph.testing.reference import INF, bars, cloud, exact_complex
+from flash_ph.testing.reference import INF, bars, cloud, exact_complex, full_complex
 
 pytestmark = pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA required")
 
@@ -99,7 +102,7 @@ def test_edges_and_triangles_match_their_definition(monkeypatch, name, share, ax
         rank = {ab: e for e, ab in enumerate(ends)}
         for e, (p, q) in enumerate(ends):
             inside = [m for m in range(len(x)) if (p, m) in square and (q, m) in square
-                      and square[p, m] + square[q, m] < square[p, q] * (1 - cech._MARGIN)]
+                      and square[p, m] + square[q, m] < square[p, q] * (1 - cech.margin(d))]
             u, v = faces[e].tolist()
             if inside:
                 # Both edges to one inner point are shorter.
@@ -165,6 +168,69 @@ def test_late_triangles_match_their_definition(monkeypatch, name):
             assert value == pytest.approx(float(_ball(square, *c)), rel=1e-9) and value < cutoff
             assert square[c[0], c[1]] >= max(square[c[0], c[2]], square[c[1], c[2]])
         _check_left_out(len(x), square, listed, cutoff)
+
+
+def test_cones_leave_room_for_rounding():
+    """A point at 1e-12 of a corner is inside the ball of a triangle by less than float64 can tell."""
+    eps, k = 1e-12, 1e-5
+    x = torch.tensor([[1, 0, 1], [0, 0, 0], [1, 1, 0],
+                      [2 * k * eps, (1 + k) * eps, (k - 1) * eps]], device="cuda")
+    expected = full_complex("cech", x)
+    assert expected[1] == [(np.float32(math.sqrt(1 / 2)), np.float32(math.sqrt(2 / 3)))]
+    for order in permutations(range(4)):
+        assert bars(cech_persistence(x[list(order)])) == expected
+
+
+@pytest.mark.parametrize("name", ["normal", "grid", "sphere", "near-grid", "clusters", "circle"])
+def test_critical_triangles_have_no_inner_point(monkeypatch, name):
+    """For H2, only points inside its ball rule out a triangle that is not obtuse."""
+    monkeypatch.setattr("flash_ph.late._SIZE", 16)
+    for seed in range(3):
+        x = cloud(name, 60, 2 + seed, seed).unique(dim=0)
+        cutoff = [INF, 1, 4][seed] * float(torch.pdist(x.double()).median()) ** 2
+        pairs = torch.combinations(torch.arange(len(x), device="cuda")).int()
+        found = Cech.critical_triangles(Late(Cech, x, cutoff), pairs[pair_squares(x, *pairs.T) < cutoff])
+        listed = {tuple(c) for c in found[0].sort(dim=1).values.tolist()}
+        assert len(listed) == len(found[0])
+        square = torch.cdist(x.double(), x.double(), compute_mode="donot_use_mm_for_euclid_dist").square()
+        c = torch.combinations(torch.arange(len(x), device="cuda"), 3)
+        # The corners p, q, r with the longest edge pq, and the squares |qr|^2 and |pr|^2 by its.
+        opposite = torch.stack([square[c[:, i], c[:, j]] for i, j in ((1, 2), (0, 2), (0, 1))], 1)
+        p, q, r = c.gather(1, opposite.argsort(dim=1)).T
+        L = square[p, q][:, None]
+        a, b = square[q, r][:, None] / L, square[p, r][:, None] / L
+        power = a * (1 + b - a) * square[p] + b * (1 + a - b) * square[q] + (a + b - 1) * square[r]
+        power = power / L / (2 * a * b) - 1
+        # The corners are on the sphere.
+        least = power.scatter(1, c, INF).amin(1)
+        value = L * 4 * a * b / (4 * a * b - (a + b - 1) ** 2)
+        acute = (a + b > 1 + 1e-9) & (value < cutoff * (1 - 1e-9))
+        needed = c[(acute & (least[:, None] > 0))[:, 0]].tolist()
+        assert {tuple(t) for t in needed} <= listed
+        # Very thin triangles may be kept, because squared lengths have too few digits for them.
+        inner = (least < -1e-6) & (a * b > 1e-5)[:, 0]
+        assert not listed & {tuple(t) for t in c[inner].tolist()}
+        assert needed or name == "grid"
+
+
+@triton.jit
+def _kernel_values(SIDES, OUT, n, BLOCK: tl.constexpr):
+    i = tl.program_id(0) * BLOCK + tl.arange(0, BLOCK)
+    on = i < n
+    a = tl.load(SIDES + n + i, on)
+    b = tl.load(SIDES + 2 * n + i, on)
+    tl.store(OUT + i, ball_value(tl.load(SIDES + i, on), a, b), on)
+
+
+def test_ball_values_agree_in_every_digit():
+    """The kernels decide which balls are below the cutoff, and PyTorch computes their values."""
+    sides = torch.rand(3, 100_000, dtype=torch.float64, device="cuda").sort(0, descending=True).values
+    sides[1:, ::3] = sides[0, ::3] * (0.5 + 1e-9 * sides[1:, ::3])
+    sides[1, ::5] = sides[0, ::5]
+    out = torch.empty_like(sides[0])
+    _kernel_values[(triton.cdiv(len(out), 128),)](
+        sides.contiguous(), out, len(out), BLOCK=128, enable_fp_fusion=False)
+    assert torch.equal(out, cech._ball_values(*sides))
 
 
 def _far(count, step):
@@ -328,8 +394,9 @@ def test_triangle_just_below_the_cutoff():
     assert ball < late.cutoff
 
 
-def _check_last_digit(columns, scale=1.):
+def _check_last_digit(monkeypatch, columns, scale=1.):
     """Of two points for the pair (0, 1), only the last one is clearly inside the ball."""
+    monkeypatch.setattr(cech, "margin", lambda d: 1e-10)
     x = torch.from_numpy((np.array(columns) * scale).astype(np.float32)).cuda()
     pair = torch.tensor([[0, 1]], dtype=torch.int32, device="cuda")
     s = torch.tensor([2, 3], dtype=torch.int32, device="cuda")
@@ -340,15 +407,15 @@ def _check_last_digit(columns, scale=1.):
         assert late.witnesses(pair, stop).tolist() == [3]
 
 
-def test_inner_point_that_only_counts_in_the_last_digit():
+def test_inner_point_that_only_counts_in_the_last_digit(monkeypatch):
     """Two points give sums on both sides of the bound, one rounding apart."""
-    _check_last_digit([
+    _check_last_digit(monkeypatch, [
         [-1, 2.e-10, 0, 0], [1, 2.e-10, 0, 0],
         [0, .9999992251396179, .0012449531350284815, 3.4431034237059066e-06],
         [0, .9999985098838806, .001726385555230081, 4.788770638697315e-06]])
 
 
-def test_inner_point_with_very_small_coordinates():
+def test_inner_point_with_very_small_coordinates(monkeypatch):
     """Scaling rounds one coordinate to zero, which a chain of roundings carries up."""
     columns = [(2. ** -98, 2. ** -98, -2. ** -150, 0)]
     for j in (-98, -72, -46):
@@ -365,4 +432,4 @@ def test_inner_point_with_very_small_coordinates():
             h = a * 2 ** (bit // 2 - 26)
             columns += [(0, 0, -h, h)] * (2 if bit % 2 else 1)
     columns.append((.75, .75, .75, .75))
-    _check_last_digit(np.array(columns).T, 2. ** 81)
+    _check_last_digit(monkeypatch, np.array(columns).T, 2. ** 81)

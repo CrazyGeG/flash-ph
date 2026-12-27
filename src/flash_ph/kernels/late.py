@@ -2,7 +2,8 @@
 
 They work from coordinates X by axis in float32, with the points in spatial order. The
 first kernels settle most pairs with near neighbours, which the graph has. The others
-scan the points near a pair. CENTRE and RADIUS are balls around blocks of SIZE
+scan the points near a pair. NEAR has near points of each one from START to STOP, nearest
+first. CENTRE and RADIUS are balls around blocks of SIZE
 consecutive points, which tell what blocks to skip.
 
 A witness of a pair pq is a point s that shows that pq is not critical. For Čech
@@ -20,6 +21,13 @@ from __future__ import annotations
 import triton
 import triton.language as tl
 
+# Squares of coordinate differences below this may have lost digits.
+_TINY = tl.constexpr(2.0 ** -96)
+# Room that every rule leaves for float64, in units of |pq|^2 and by ``late.coordinate_error``.
+# It is far above the rounding of squared lengths and balls and ``cech.margin``, so that
+# searches in float64 agree.
+_DEPTH = tl.constexpr(2.0 ** -20)
+
 
 @triton.jit
 def wide(cut, L, error, most):
@@ -28,6 +36,40 @@ def wide(cut, L, error, most):
     ``error`` is a bound for the relative error of L and the arithmetic here.
     """
     return tl.minimum(most, tl.maximum(cut / L * (1 + error) - 1, 0.0))
+
+
+@triton.jit
+def widest(L, a, b, error):
+    """The greatest ``wide`` for which a point s, given by |ps|^2 and |qs|^2, rules out
+    needed triangles on pq, or 0. Errors of ``depth`` and ``off`` are at most ``error``."""
+    depth = (L - a - b) / L * 0.5
+    skew = (a - b) / L
+    off = tl.maximum(0.25 - depth - skew * skew * 0.25, 0.0)
+    sure = depth - error
+    return tl.where(sure > 0, sure * sure / (off + error), 0.0)
+
+
+@triton.jit
+def settles(inner, own, L, cut, error, most, OWNER: tl.constexpr, LUNE: tl.constexpr):
+    """Whether s settles pq, from products (s - p)(q - p) and the squares |ps|^2 and |pq|^2.
+
+    Also returns a lower bound for the depth of s times |pq|. The errors of ``part``, which is
+    |ps| times the cosine at p, and of the depth times |pq| are less than half of
+    ``late.coordinate_error`` times |ps|, however short ps is.
+    """
+    length = tl.sqrt(tl.where(L > 0, L, 1.0))
+    unit = 1 / length
+    part = inner * unit
+    if LUNE & ~OWNER:
+        part = 2 * part
+    gain = part - own * unit - error * (tl.sqrt(own) + _DEPTH * length)
+    rules = (own > _TINY) & (gain > 0)
+    if OWNER:
+        bound = wide(cut, tl.where(L > 0, L, 1.0), error, most)
+        rules = rules & (gain * gain > bound * (own * (1 + error) - part * part))
+    else:
+        rules = rules & (own < L * (1 - 2 * error))
+    return rules, gain
 
 
 @triton.jit
@@ -42,8 +84,21 @@ def least(values, lane, open_, flag):
 
 
 @triton.jit
+def append(OUT, COUNT, CAPACITY, keep, first, second):
+    """Append a row (first, second) for each lane of ``keep``. COUNT also counts rows
+    beyond CAPACITY, which are not stored."""
+    one = keep.to(tl.int64)
+    found = tl.sum(one, 0)
+    if found > 0:
+        slot = tl.atomic_add(COUNT, found) + tl.cumsum(one, 0) - 1
+        keep = keep & (slot < CAPACITY)
+        tl.store(OUT + 2 * slot, first, keep)
+        tl.store(OUT + 2 * slot + 1, second, keep)
+
+
+@triton.jit
 def open_blocks(
-    X, LEFT, COUNT, CAPACITY, LIST, NEAR, PTR, n, d, error, most, CENTRE, RADIUS, low, high,
+    X, LEFT, COUNT, CAPACITY, LIST, NEAR, START, STOP, n, d, error, most, CENTRE, RADIUS, low, high,
     OWNER: tl.constexpr, LUNE: tl.constexpr, SIZE: tl.constexpr, LISTED: tl.constexpr,
 ):
     """List blocks of points q that may have a pair pq which no near neighbour settles.
@@ -56,8 +111,8 @@ def open_blocks(
     """
     item = tl.program_id(0)
     p = tl.load(LIST + (2 * item if LISTED else item))
-    at = tl.load(PTR + p) + tl.arange(0, 32)
-    on = at < tl.load(PTR + p + 1)
+    at = tl.load(START + p) + tl.arange(0, 32)
+    on = at < tl.load(STOP + p)
     s = tl.load(NEAR + at, on, 0)
     blocks = (n + SIZE - 1) // SIZE
     first = tl.load(LIST + 2 * item + 1) * 32 if LISTED else p // SIZE
@@ -82,8 +137,7 @@ def open_blocks(
         if OWNER:
             # With t the angle between ps and pq, and r = |ps| / |pq|, the depth is
             # r (cos t - r), and the test is cos t - r > root sin t. Both t and r are
-            # largest for one q. The depth has to be clear as well, which excludes s very
-            # close to p. An upper bound for t replaces its rounded value.
+            # largest for one q. An upper bound for t replaces its rounded value.
             root = tl.sqrt(most)
             outside = far > radius * 1.01
             apart = tl.where(outside, far, 1.0)
@@ -95,25 +149,21 @@ def open_blocks(
             gap = cos * cosine[None, :] - sin * sine[None, :]
             gap = gap - short / (apart - tl.minimum(radius, 0.995 * apart))[None, :]
             turn = sin * cosine[None, :] + cos * sine[None, :]
-            closed = (cos > 0) & outside[None, :] & (gap - root * turn > 4 * error * (1 + root))
-            closed = closed & (short / (apart + radius)[None, :] * gap > 4 * error)
+            room = gap - root * turn - 4 * error * (1 + root)
+            closed = (cos > 0) & outside[None, :] & (
+                short / (apart + radius)[None, :] * room > _DEPTH * error)
         else:
             # The least product (s - p)(q - p) for q in the ball around the block.
             gain = inner - short * radius[None, :]
+            slack = error * (short + _DEPTH * reach[None, :]) * reach[None, :]
             if LUNE:
-                closed = 2 * gain - own[:, None] > error * (reach * reach)[None, :]
+                closed = 2 * gain - own[:, None] > slack
                 closed = closed & (own < low * low * (1 - error))[:, None]
             else:
-                closed = gain - own[:, None] > error * (reach * reach)[None, :]
-        closed = tl.max((on[:, None] & closed).to(tl.int32), 0)
+                closed = gain - own[:, None] > slack
+        closed = tl.max(((on & (own > _TINY))[:, None] & closed).to(tl.int32), 0)
         left = valid & (closed == 0) & (far - radius < high) & (reach > low)
-        one = left.to(tl.int64)
-        found = tl.sum(one, 0)
-        if found > 0:
-            slot = tl.atomic_add(COUNT, found) + tl.cumsum(one, 0) - 1
-            left = left & (slot < CAPACITY)
-            tl.store(LEFT + 2 * slot, p, left)
-            tl.store(LEFT + 2 * slot + 1, block, left)
+        append(LEFT, COUNT, CAPACITY, left, p, block)
         first += 32
 
 
@@ -187,29 +237,8 @@ def lunes_with_centre(
 
 
 @triton.jit
-def _settled(
-    inner, own, L, on, cut, error, most, OWNER: tl.constexpr, LUNE: tl.constexpr,
-):
-    """Pairs that one of the points s settles, from products (s - p)(q - p) and |ps|^2."""
-    unit = tl.where(L > 0, L, 1.0)
-    inner = inner / unit
-    own = own / unit
-    if OWNER:
-        depth = inner - own
-        sure = depth - error
-        skew = 2 * inner - 1
-        off = tl.maximum(0.25 - depth - skew * skew * 0.25, 0.0)
-        rules = (sure > 0) & (sure * sure > wide(cut, unit, error, most) * (off + error))
-    elif LUNE:
-        rules = (2 * inner - own > error) & (own < 1 - error)
-    else:
-        rules = inner - own > error
-    return tl.max((on & rules).to(tl.int32), 0) > 0
-
-
-@triton.jit
 def later_pairs(
-    X, LEFT, COUNT, CAPACITY, LIST, NEAR, PTR, n, d, error, most, SAMPLE, begin, end, cut,
+    X, LEFT, COUNT, CAPACITY, LIST, NEAR, START, STOP, n, d, error, most, SAMPLE, begin, end, cut,
     OWNER: tl.constexpr, LUNE: tl.constexpr, NEAR_STEPS: tl.constexpr,
     SAMPLE_STEPS: tl.constexpr,
 ):
@@ -232,8 +261,8 @@ def later_pairs(
     for part in tl.static_range(NEAR_STEPS + SAMPLE_STEPS):
         if tl.max(left.to(tl.int32), 0) > 0:
             if part < NEAR_STEPS:
-                at = tl.load(PTR + p) + 32 * part + lane
-                on = at < tl.load(PTR + p + 1)
+                at = tl.load(START + p) + 32 * part + lane
+                on = at < tl.load(STOP + p)
                 s = tl.load(NEAR + at, on, 0)
             else:
                 s = tl.load(SAMPLE + 32 * (part - NEAR_STEPS) + lane)
@@ -247,20 +276,14 @@ def later_pairs(
                 own += delta * delta
                 inner += delta[:, None] * (tl.load(axis + q, left, 0.0) - origin)[None, :]
             on = on[:, None] & (s[:, None] != q[None, :])
-            left = left & ~_settled(
-                inner, own[:, None], L[None, :], on, cut, error, most, OWNER, LUNE)
-    one = left.to(tl.int64)
-    found = tl.sum(one, 0)
-    if found > 0:
-        slot = tl.atomic_add(COUNT, found) + tl.cumsum(one, 0) - 1
-        left = left & (slot < CAPACITY)
-        tl.store(LEFT + 2 * slot, p, left)
-        tl.store(LEFT + 2 * slot + 1, q, left)
+            rules, _ = settles(inner, own[:, None], L[None, :], cut, error, most, OWNER, LUNE)
+            left = left & (tl.max((on & rules).to(tl.int32), 0) == 0)
+    append(LEFT, COUNT, CAPACITY, left, p, q)
 
 
 @triton.jit
 def other_end(
-    X, OUT, PAIRS, count, NEAR, PTR, n, d, error, most, cut, OWNER: tl.constexpr,
+    X, OUT, PAIRS, count, NEAR, START, STOP, n, d, error, most, cut, OWNER: tl.constexpr,
     LUNE: tl.constexpr, NEAR_STEPS: tl.constexpr,
 ):
     """Repeat the test of ``later_pairs`` with the neighbours of q, for listed pairs."""
@@ -271,8 +294,8 @@ def other_end(
     left = valid
     for part in tl.static_range(NEAR_STEPS):
         if tl.max(left.to(tl.int32), 0) > 0:
-            at = tl.load(PTR + q)[None, :] + 32 * part + tl.arange(0, 32)[:, None]
-            on = left[None, :] & (at < tl.load(PTR + q + 1)[None, :])
+            at = tl.load(START + q)[None, :] + 32 * part + tl.arange(0, 32)[:, None]
+            on = left[None, :] & (at < tl.load(STOP + q)[None, :])
             s = tl.load(NEAR + at, on, 0)
             on = on & (s != p[None, :])
             L = tl.zeros([32], tl.float32)
@@ -286,7 +309,8 @@ def other_end(
                 L += across * across
                 own += delta * delta
                 inner += delta * across[None, :]
-            left = left & ~_settled(inner, own, L[None, :], on, cut, error, most, OWNER, LUNE)
+            rules, _ = settles(inner, own, L[None, :], cut, error, most, OWNER, LUNE)
+            left = left & (tl.max((on & rules).to(tl.int32), 0) == 0)
     tl.store(OUT + index, left.to(tl.int32), valid)
 
 
@@ -437,13 +461,8 @@ def witnesses(
             best = tl.minimum(best, value)
             near = near & (lane != pick)
             if OWNER:
-                depth = (L - a - b) / L * 0.5
-                skew = tl.where(on, a - b, 0.0) / L
-                off = tl.maximum(0.25 - depth - skew * skew * 0.25, 0.0)
-                sure = depth - error
-                rules = on & (sure > 0) & (
-                    sure * sure > wide(cut, L, error, most) * (off + error))
-                settled = settled | (tl.max(rules.to(tl.int32), 0) > 0)
+                rule = tl.where(on, widest(L, a, b, error), 0.0)
+                settled = settled | (tl.max(rule, 0) > wide(cut, L, error, most))
                 near = near & ~settled
             if STOP:
                 near = near & (best >= clear_total)
@@ -514,18 +533,13 @@ def link_parts(
                 at = tl.where(value < best, here, at)
                 best = tl.minimum(best, value)
                 left = left & ~sure
-                one = left.to(tl.int64)
-                found = tl.sum(one, 0)
-                unsure = unsure | (found > 0).to(tl.int32)
+                unsure = unsure | tl.max(left.to(tl.int32), 0)
                 if used > 1:
                     sees = sees & sure[None, :]
                     both = sees[:, None, :] & sees[None, :, :]
                     joins = joins | (tl.max(both.to(tl.int32), 2) > 0)
-                if last & (found > 0):
-                    at_row = tl.atomic_add(COUNT, found) + tl.cumsum(one, 0) - 1
-                    left = left & (at_row < CAPACITY)
-                    tl.store(OUT + 2 * at_row, e, left)
-                    tl.store(OUT + 2 * at_row + 1, s, left)
+                if last:
+                    append(OUT, COUNT, CAPACITY, left, e, s)
                 near = near & (lane != pick)
                 pick, _, low = least(far, lane, near, near)
         more = best < float("inf")
@@ -541,14 +555,7 @@ def link_parts(
         label = slot
         for _ in tl.static_range(K):
             label = tl.minimum(label, tl.min(tl.where(joins, label[None, :], K), 1))
-        keep = (slot < used) & (label == slot) & (slot > 0)
-        one = keep.to(tl.int64)
-        found = tl.sum(one, 0)
-        if found > 0:
-            row = tl.atomic_add(COUNT, found) + tl.cumsum(one, 0) - 1
-            keep = keep & (row < CAPACITY)
-            tl.store(OUT + 2 * row, e, keep)
-            tl.store(OUT + 2 * row + 1, marked, keep)
+        append(OUT, COUNT, CAPACITY, (slot < used) & (label == slot) & (slot > 0), e, marked)
 
 
 @triton.jit
@@ -590,18 +597,32 @@ def _ball(x, y, z, M, UP: tl.constexpr):
 
 
 @triton.jit
+def _inside(L, a, b, wp, wq, wr, slack):
+    """Whether s is clearly inside the ball of an acute triangle pqr with longest edge pq.
+
+    From the squares L = |pq|^2, a = |qr|^2, b = |pr|^2 and those from s to p, q and r. The
+    corners have the weights a (L + b - a), b (L + a - b) and L (a + b - L) for the centre.
+    """
+    a = a / L
+    b = b / L
+    power = (a * (1 + b - a) * wp + b * (1 + a - b) * wq + (a + b - 1) * wr) / L
+    return power + slack < 2 * a * b * (1 - slack)
+
+
+@triton.jit
 def late_triangles(
     X, Y, CENTRE, RADIUS, I, J, OUT, COUNT, CAPACITY, n, d, blocks, cut, LIMITS, error, margin,
-    SIZE: tl.constexpr, K: tl.constexpr,
+    INNER: tl.constexpr, SIZE: tl.constexpr, K: tl.constexpr,
 ):
     """List triangles pqr with longest edge pq that few points leave, as rows (pair, r).
 
-    The first pass applies rule 4 to the points in the ball of pq. The second one takes
-    the points r at most |pq| from both ends. Of each quarter of the lanes, the point
-    closest to the middle of pq is tried as fourth point. In the end, float64 sums of the
-    coordinates Y decide. LIMITS has the cutoff and the factor for angles that count as
+    The first pass applies the rule for whole pairs to the points in the ball of pq. The
+    second one takes the points r at most |pq| from both ends. Of each quarter of the lanes,
+    the point closest to the middle of pq is tried as fourth point. In the end, float64 sums
+    of the coordinates Y decide. LIMITS has the cutoff and the factor for angles that count as
     obtuse. The first of two scans finds the earliest triangle. Its third point is tried as
-    fourth point in the second one, which helps if the balls nearly agree.
+    fourth point in the second one, which helps if the balls nearly agree. With INNER, only
+    points inside the ball of a triangle rule it out, and one scan is enough.
     """
     e = tl.program_id(0)
     p = tl.load(I + e)
@@ -627,14 +648,8 @@ def late_triangles(
             s = (first + pick) * SIZE + lane
             on = (s < n) & (s != p) & (s != q)
             a, b = _squares(X, s, on, p, q, n, d, tl.float32)
-            total = tl.where(on, a + b, 3e18)
-            depth = (L - total) / L * 0.5
-            skew = tl.where(on, a - b, 0.0) / L
-            off = tl.maximum(0.25 - depth - skew * skew * 0.25, 0.0)
-            sure = depth - error
-            rule = tl.where(on & (sure > 0), sure * sure / (off + error), 0.0)
-            ruled = tl.maximum(ruled, tl.max(rule, 0))
-            part = tl.reshape(total, [SIZE // K, K])
+            ruled = tl.maximum(ruled, tl.max(tl.where(on, widest(L, a, b, error), 0.0), 0))
+            part = tl.reshape(tl.where(on, a + b, 3e18), [SIZE // K, K])
             value = tl.min(part, 0)
             here = row == tl.argmin(part, 0).to(tl.int32)[None, :]
             here = tl.sum(tl.where(here, tl.reshape(s, [SIZE // K, K]), 0), 0)
@@ -662,13 +677,13 @@ def late_triangles(
         longest = _square(Y, p, q, n, d, tl.float64)
         earliest = tl.full([], float("inf"), tl.float64)
         y = tl.full([], -1, tl.int32)
-        for listing in tl.static_range(2):
+        for listing in tl.static_range(INNER, 2):
             yp = tl.full([], 0.0, tl.float32)
             yq = tl.full([], 0.0, tl.float32)
             if listing:
                 yp = _square(X, p, tl.maximum(y, 0), n, d, tl.float32)
                 yq = _square(X, q, tl.maximum(y, 0), n, d, tl.float32)
-            for first in range(0, blocks if (listing == 0) | (y >= 0) else 0, SIZE):
+            for first in range(0, blocks if INNER | (listing == 0) | (y >= 0) else 0, SIZE):
                 block = first + lane
                 valid = block < blocks
                 radius = tl.load(RADIUS + block, valid, 0.0)
@@ -701,19 +716,27 @@ def late_triangles(
                             wr += t * t
                         pair = use[:, None] & ok[None, :]
                         wr = tl.where(pair, wr, 0.0)
-                        acute = ((b - L) + a > margin * L)[None, :]
-                        cone = pair & ((base < limit[None, :]) | (inner & acute))
-                        cone = cone & (
-                            _ball(b[None, :], wp, wr, margin, UP=True) < limit[None, :])
-                        cone = cone & (
-                            _ball(a[None, :], wq, wr, margin, UP=True) < limit[None, :])
+                        if INNER:
+                            cone = pair & _inside(L, a[None, :], b[None, :], wp, wq, wr, 8 * margin)
+                        else:
+                            acute = ((b - L) + a > margin * L)[None, :]
+                            cone = pair & ((base < limit[None, :]) | (inner & acute))
+                            cone = cone & (
+                                _ball(b[None, :], wp, wr, margin, UP=True) < limit[None, :])
+                            cone = cone & (
+                                _ball(a[None, :], wq, wr, margin, UP=True) < limit[None, :])
                         ok = ok & (tl.max(cone.to(tl.int32), 0) == 0)
                     if tl.max(ok.to(tl.int32), 0) > 0:
                         to_p, to_q = _squares(Y, r, ok, p, q, n, d, tl.float64)
                         ball = ball_value(longest, to_p, to_q)
                         ok = ok & (ball < tl.load(LIMITS))
                         ok = ok & (to_p + to_q >= longest * tl.load(LIMITS + 1))
-                        if listing:
+                        own = _key(p, q, n)
+                        ok = ok & ((to_p < longest) | (to_p == longest) & (_key(p, r, n) < own))
+                        ok = ok & ((to_q < longest) | (to_q == longest) & (_key(q, r, n) < own))
+                        if INNER:
+                            append(OUT, COUNT, CAPACITY, ok, e, r)
+                        elif listing:
                             to_y = tl.zeros([SIZE], tl.float32)
                             for k in range(d):
                                 axis = X + k.to(tl.int64) * n
@@ -722,14 +745,7 @@ def late_triangles(
                             cover = (earliest < ball) | ((earliest == ball) & (y < r))
                             cover = cover & (_ball(b, yp, to_y, margin, UP=True) < limit)
                             cover = cover & (_ball(a, yq, to_y, margin, UP=True) < limit)
-                            ok = ok & ~cover
-                            one = ok.to(tl.int64)
-                            found = tl.sum(one, 0)
-                            if found > 0:
-                                slot = tl.atomic_add(COUNT, found) + tl.cumsum(one, 0) - 1
-                                ok = ok & (slot < CAPACITY)
-                                tl.store(OUT + 2 * slot, e, ok)
-                                tl.store(OUT + 2 * slot + 1, r, ok)
+                            append(OUT, COUNT, CAPACITY, ok & ~cover, e, r)
                         else:
                             ball = tl.where(ok, ball, float("inf"))
                             here = tl.argmin(ball, 0).to(tl.int32)
@@ -745,9 +761,13 @@ def late_triangles(
 
 @triton.jit
 def redundant(
-    X, CENTRE, RADIUS, P, Q, R, OUT, n, d, blocks, error, margin, SIZE: tl.constexpr,
+    X, Y, CENTRE, RADIUS, P, Q, R, OUT, n, d, blocks, margin, slack, INNER: tl.constexpr,
+    SIZE: tl.constexpr,
 ):
-    """1 for each triangle pqr that some point near its ball makes redundant, else 0."""
+    """1 for each triangle pqr that some point near its ball makes redundant, else 0.
+
+    With INNER, the point has to be inside the ball, by float64 sums of the coordinates Y.
+    """
     e = tl.program_id(0)
     p = tl.load(P + e)
     q = tl.load(Q + e)
@@ -785,20 +805,21 @@ def redundant(
         while low < 3e38:
             s = (first + pick) * SIZE + lane
             on = (s < n) & (s != p) & (s != q) & (s != r)
-            a, b = _squares(X, s, on, p, q, n, d, tl.float32)
-            c = tl.zeros([SIZE], tl.float32)
-            for k in range(d):
-                axis = X + k.to(tl.int64) * n
-                step = tl.load(axis + s, on, 0.0) - tl.load(axis + r)
-                c += step * step
-            on = on & (a < limit) & (b < limit) & (c < limit)
-            a = tl.where(on, a, 1.0)
-            b = tl.where(on, b, 1.0)
-            c = tl.where(on, c, 1.0)
-            inner = acute & (a + b < pq * (1 - margin))
-            on = on & ((_ball(pq, a, b, margin, UP=True) < limit) | inner)
-            on = on & (_ball(pr, a, c, margin, UP=True) < limit)
-            on = on & (_ball(qr, b, c, margin, UP=True) < limit)
+            DT = tl.float64 if INNER else tl.float32
+            a, b = _squares(Y, s, on, p, q, n, d, DT)
+            c, _ = _squares(Y, s, on, r, r, n, d, DT)
+            if INNER:
+                on = on & _inside(_square(Y, p, q, n, d, DT), _square(Y, q, r, n, d, DT),
+                                  _square(Y, p, r, n, d, DT), a, b, c, slack)
+            else:
+                on = on & (a < limit) & (b < limit) & (c < limit)
+                a = tl.where(on, a, 1.0)
+                b = tl.where(on, b, 1.0)
+                c = tl.where(on, c, 1.0)
+                inner = acute & (a + b < pq * (1 - margin))
+                on = on & ((_ball(pq, a, b, margin, UP=True) < limit) | inner)
+                on = on & (_ball(pr, a, c, margin, UP=True) < limit)
+                on = on & (_ball(qr, b, c, margin, UP=True) < limit)
             hit = tl.maximum(hit, tl.max(on.to(tl.int32), 0))
             near = near & (lane != pick) & (hit == 0)
             pick, _, low = least(far, lane, near, near)

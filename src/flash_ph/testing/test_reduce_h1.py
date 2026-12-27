@@ -1,7 +1,4 @@
-"""Tests for GPU-native H1 persistence reduction (reduce_h1_gpu.py).
-
-Parity tests against ripser across various point cloud configurations.
-"""
+"""Automatic H1 diagrams on CUDA against ripser, for various point clouds."""
 import pytest
 import numpy as np
 import torch

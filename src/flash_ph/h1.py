@@ -1,7 +1,6 @@
 """H0 and H1 of a Rips or Čech filtration on CUDA from a part of its edges.
 
-An edge is critical if no earlier edges join its ends within simplices of the same
-value. Only critical edges join components or start H1 classes. Every other edge pq comes
+An edge is critical if it joins two components or starts an H1 class. Every other edge pq comes
 with a triangle pqs of the same value, where s is a witness, and the path ps + sq can
 replace pq in later boundaries. Few triangles are needed besides these. Then:
 
@@ -41,8 +40,8 @@ _TRIAL = 3 << 19
 _FIRST = 1 << 18, 24
 _PART = 128
 _LARGE = 1 << 25
-# Memory of a graph and its search, in bytes per edge, and the share of the free memory
-# that the largest graph may take.
+# Memory of a graph and its search, in bytes per edge, with room to spare, and the share of
+# the free memory that the largest graph may take.
 _BYTES = 200
 _SHARE = 0.7
 # Points in the sample that predicts when long classes die. With few points, a short search
@@ -52,9 +51,9 @@ _FEW = 1 << 14
 _QUICK = 1 << 21
 # Fewest late triangles in the first part whose boundaries are computed.
 _SOME = 1 << 12
-# Entries for one triangle in a program that computes boundaries, and those held at once
-# if a triangle needs more.
-_SLOTS = 8, 32
+# Entries for one triangle in the program that computes boundaries, a power of two from 4 on,
+# and those held at once if triangles need more.
+_SLOTS = 32
 _MAX_ENTRIES = 1 << 27
 
 
@@ -75,23 +74,15 @@ def boundaries(faces: Tensor, triangles: Tensor) -> Tensor:
 
     In ``faces``, births stand for themselves, and the last row for a sum without terms.
     """
-    nothing, T, done = len(faces) - 1, len(triangles), []
-    left = torch.arange(T, device=faces.device)
-    # Nearly all rows stay short, and several of them share a program then.
-    for slots in _SLOTS[T <= 50_000:] if T else ():
-        rows = triangles[left] if done else triangles
-        key = emit(lambda *out: kernels.births_in_boundaries[
-            (triton.cdiv(len(rows) * slots, 32),)](
-                faces, rows, *out, nothing, len(rows), SLOTS=slots, ROWS=32 // slots,
-                num_warps=1), 1, faces.device, max(1 << 12, 8 * len(rows)), torch.int64)[:, 0]
-        if done:
-            key = left[key >> 32] << 32 | key & LOW
-        # Rows that are too long have a key with ``nothing`` instead.
-        lost = (key & LOW) == nothing
-        if not lost.any():
-            return torch.cat((*done, key))
-        done.append(key[~lost])
-        left = key[lost] >> 32
+    nothing, T = len(faces) - 1, len(triangles)
+    key = emit(lambda *out: T and kernels.births_in_boundaries[(T,)](
+        faces, triangles, *out, nothing, SLOTS=_SLOTS, num_warps=1),
+        1, faces.device, max(1 << 12, 8 * T), torch.int64)[:, 0]
+    # Rows that are too long have a key with ``nothing`` instead.
+    lost = (key & LOW) == nothing
+    if not lost.any():
+        return key
+    done, left = [key[~lost]], key[lost] >> 32
     todo = [(0, len(left))]
     while todo:
         begin, end = todo.pop()
@@ -181,7 +172,7 @@ def _first_limit(late: Late):
         return whole
     lengths, first = _Lengths(late.points, cutoff), max(_FIRST[0], _FIRST[1] * n)
     every, start = lengths.every, lengths.quantile(first)
-    if every <= max(_TRIAL, 8 * first) or start == cutoff:
+    if every <= 8 * first or start == cutoff:
         return whole
     graph = _graph(late.kind, late.points, start)
     try:
@@ -199,10 +190,15 @@ def _first_limit(late: Late):
         begin, end, size = max(0, begin - size), begin, 4 * size
         part = late.witnesses(pairs[begin:end], stop=True) < 0
         critical = torch.cat((part.nonzero()[:, 0] + begin, critical))
-    last, most = (
-        max(first, late.kind.further * lengths.count(float(square[critical[-k]]))
-            if k <= len(critical) else 0) for k in (1, few))
-    count = last if last <= 4 * most else most
+
+    def edges_past(k):
+        """Edges of a graph that reaches a little beyond the k-th last critical pair."""
+        if k > len(critical):
+            return first
+        return max(first, late.kind.further * lengths.count(float(square[critical[-k]])))
+
+    # It has all critical pairs, unless leaving out the last ``few`` makes it much smaller.
+    count = edges_past(1) if edges_past(1) <= 4 * edges_past(few) else edges_past(few)
     if 2 * count > every:
         # If a graph of all is too large, more has to be done without lists.
         if every <= _LARGE:
@@ -243,7 +239,7 @@ def _last_death(kind, points: Tensor, cutoff: float) -> float:
 def _beyond(graph: Graph, limit: float, late: Late, most: float):
     """Needed triangles with values from ``limit`` on, or None if that takes too long.
 
-    Their longest edges have at least 3/4 of that value for Čech, and all of it for Rips.
+    The longest edges have at least 3/4 of that value for Čech, and all of it for Rips.
     The points near each such pair that near neighbours leave are scanned, in all at most
     ``most`` blocks of them. Returns the corners and the values, ascending.
     """
@@ -344,7 +340,8 @@ def pair_edges(graph: Graph, tail: Tensor, later: Tensor, search: Search) -> Pai
     """Pairs from the search in a graph.
 
     Critical edges beyond the graph have their ends in ``tail`` and values in ``later``.
-    Their numbers follow the ranks of the edges.
+    Their numbers follow the ranks of the edges. In ``search.faces``, births get their own
+    number, and critical edges that join components no longer lead anywhere.
     """
     E, device = len(graph.length), tail.device
     nothing = E + len(tail)
@@ -382,56 +379,79 @@ def _extend(
     return pairs
 
 
+def blocks_for(E: float, n: int) -> float:
+    """Blocks of points that a scan reads in the time that a graph with E edges takes.
+
+    An edge takes as long as one block, and more if points have many neighbours.
+    """
+    return min(E * (1 + E / n / 200), 1 << 30)
+
+
+def _plan(late: Late, pairs: Pairs, E: int, limit: float, lengths: _Lengths):
+    """What to do if classes are left at the limit of a graph with E edges.
+
+    Returns the squares up to which later triangles are searched, one after the other, how
+    many blocks of points that may read, and the limit of the next graph if it needs more.
+    Without memory for a larger graph, the search has no bound and that limit is None.
+    """
+    kind, n, cutoff = late.kind, late.n, late.cutoff
+    # Most classes die soon after the last one started.
+    count = 4 * lengths.count(limit)
+    if pairs.births[-1] >= E:
+        count = max(count, kind.further * lengths.count(kind.square(float(pairs.birth[-1]))))
+    longer = lengths.quantile(count)
+    # A sample may tell when those die that started long ago. Later triangles do not matter.
+    guess = _last_death(kind, late.points, cutoff)
+    left = pairs.birth[(pairs.killer < 0) & (pairs.births < E)]
+    if len(left) and kind.square(float(left[-1])) < limit / 4:
+        longer = max(longer, guess)
+    stops = (guess, cutoff) if limit < guess < cutoff else (cutoff,)
+    room = _SHARE * _room(late.points) if n * n // 2 > _LARGE else math.inf
+    largest = lengths.quantile(room)
+    if limit >= largest:
+        return stops, math.inf, None
+    most = blocks_for(min(lengths.count(longer), room), n)
+    if not limit < longer < lengths.quantile(0.9 * lengths.every):
+        longer = cutoff
+    return stops, most, min(longer, largest)
+
+
 def _h0_h1(late: Late) -> tuple[Tensor, Tensor]:
     """Values at which components merge, ascending, and the unsorted H1 bars.
 
+    ``late`` has the points and the cutoff, and searches pairs that a graph leaves out.
     ``late.kind`` has the rules of the filtration:
 
     - ``value`` of an edge from its square, back with ``square``, and the values of listed
       pairs with ``lengths``, infinite from a square on,
     - ``search`` for the edges of a graph, which returns a ``Search``,
     - ``late_triangles``, ``settle`` and ``is_witness`` for pairs of points,
-    - numbers for ``late.py``: ``lune``, ``most``, ``capped``,
+    - for ``late.py``: whether witnesses are the points of the ``lune``, closer to both ends
+      of a pair than these are to each other, or else of its ball, the largest ``wide`` in
+      ``kernels/late.py`` as ``most``, and whether the cutoff makes it smaller, ``capped``,
     - ``further``, how many more edges than up to the last critical one end all classes,
     - ``shortest``, the least square of the longest edge of a triangle by its value.
     """
-    kind, points, cutoff, n = late.kind, late.points, late.cutoff, late.n
+    kind, cutoff = late.kind, late.cutoff
     limit, tail, tail_square, lengths, graph = _first_limit(late)
     while True:
-        graph = graph or _graph(kind, points, limit)
+        graph = graph or _graph(kind, late.points, limit)
         E = len(graph.length)
         pairs = pair_edges(graph, tail, kind.value(tail_square),
                            kind.search(graph, limit, E + len(tail) + 1))
         if limit == cutoff or pairs.done():
             break
-        found = n <= _FEW and _extend(pairs, graph, limit, (cutoff,), late, tail, _QUICK)
+        # Few points get a short search for the triangles that end the other classes first.
+        found = late.n <= _FEW and _extend(pairs, graph, limit, (cutoff,), late, tail, _QUICK)
+        if not found:
+            stops, most, longer = _plan(late, pairs, E, limit, lengths)
+            found = _extend(pairs, graph, limit, stops, late, tail, most)
         if found:
             pairs = found
             break
-        # Most classes die soon after the last one started. A sample may tell when those die
-        # that started long ago, and later triangles do not matter.
-        guess, count = _last_death(kind, points, cutoff), 4 * lengths.count(limit)
-        if pairs.births[-1] >= E:
-            count = max(count, kind.further * lengths.count(kind.square(float(pairs.birth[-1]))))
-        left = pairs.birth[(pairs.killer < 0) & (pairs.births < E)]
-        long = len(left) and kind.square(float(left[-1])) < limit / 4
-        longer = max(lengths.quantile(count), guess if long else 0.0)
-        room = _SHARE * _room(points) if n * n // 2 > _LARGE else math.inf
-        largest = limit >= lengths.quantile(room)
-        # An edge of the next graph takes as long as one block of points in the other
-        # search, and more if points have many neighbours.
-        ahead = min(lengths.count(longer), room)
-        most = math.inf if largest else min(ahead * (1 + ahead / n / 200), 1 << 30)
-        stops = (guess, cutoff) if limit < guess < cutoff else (cutoff,)
-        found = _extend(pairs, graph, limit, stops, late, tail, most)
-        if found:
-            pairs = found
-            break
-        if largest:
-            raise MemoryError("Exact H1 needs too many edges, please set a cutoff")
-        longer = longer if limit < longer < lengths.quantile(0.9 * lengths.every) else cutoff
-        limit = min(longer, max(lengths.quantile(room), limit))
-        graph = pairs = None
+        if longer is None:
+            raise MemoryError("Exact H1 needs too many edges, please set a smaller cutoff")
+        limit, graph, pairs = longer, None, None
         keep = tail_square >= limit
         tail, tail_square = tail[keep], tail_square[keep]
     return pairs.merges, intervals(pairs.birth, pairs.killer, pairs.value)
@@ -473,13 +493,21 @@ def diagrams(kind, points: Tensor, cutoff: float, max_dim: int = 1) -> list[Tens
     h0[:repeats, 1] = 0
     if n - repeats < 2 or not cutoff:
         return [h0] + [h0[:0].clone() for _ in range(max_dim)]
+    # Axes on which all points agree add nothing to the lengths.
+    points = points[:, (points != points[0]).any(0)].contiguous()
+    # All squared values are below twice that of the diagonal of a box around the points.
+    if cutoff > 4 * float((points.amax(0).double() - points.amin(0)).square().sum()):
+        cutoff = math.inf
     if len(points) ** 2 // 2 > _TRIAL:
         points = points[edges.spatial_order(points)].contiguous()
     late = Late(kind, points, cutoff)
-    if max_dim:
-        merges, *found = _h0_h1(late)
-    else:
-        merges, found = kind.value(_h0(late)), []
+    try:
+        if max_dim:
+            merges, *found = _h0_h1(late)
+        else:
+            merges, found = kind.value(_h0(late)), []
+    except torch.cuda.OutOfMemoryError as error:
+        raise MemoryError("The diagrams need more memory, please set a smaller cutoff") from error
     merges = kind.unit(merges)
     h0[repeats:repeats + len(merges), 1] = merges
     lost, higher = merges.isinf().any(), []

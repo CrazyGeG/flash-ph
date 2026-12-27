@@ -2,7 +2,7 @@
 
 **GPU-accelerated exact Rips and Čech persistent homology**
 
-flash-ph computes exact Vietoris-Rips persistent homology (H0, H1, H2) over Z/2Z using PyTorch + Triton kernels on NVIDIA GPUs. Use `rips_persistence` for intervals, `rips_persistence_pairs` or `rips_apparent_pairs` for simplex identities, and `rips_decomposition` for sparse boundary matrices. The `RipsComplex` class provides the same queries.
+flash-ph computes exact Vietoris-Rips and Čech persistent homology (H0, H1, H2) over Z/2Z using PyTorch + Triton kernels on NVIDIA GPUs. Use `rips_persistence` for intervals, `rips_persistence_pairs` or `rips_apparent_pairs` for simplex identities, and `rips_decomposition` for sparse boundary matrices. The `RipsComplex` class provides the same queries.
 
 ## Install
 
@@ -73,8 +73,9 @@ h0, h1 = cech_persistence(pts, max_radius=0.5)    # strict cutoff
 `cech_persistence` computes exact Čech H0 and H1 over Z/2 on CUDA. A simplex
 enters at the radius of its minimum enclosing ball, so the filtration has the
 homology of the union of balls. Values are radii: an edge enters at half its
-length, whereas `rips_persistence` uses the full length. The ambient dimension
-hardly matters, but time grows with the intrinsic dimension.
+length, whereas `rips_persistence` uses the full length. The time mainly grows with the
+intrinsic dimension. More coordinates only make each distance slower, up to 64 of them (see
+Limits).
 
 The search is the same as for Rips. Without `max_radius`, a graph with a small part of
 all pairs is usually enough to find every H1 bar, and the few later pairs that matter are
@@ -202,7 +203,7 @@ quadratically. Neither the diagram API nor pair queries pay for this export.
 
 ## Scope and Guarantees
 
-- **Exact** Vietoris-Rips persistent homology over Z/2Z.
+- **Exact** Vietoris-Rips and Čech persistent homology over Z/2Z.
 - **Euclidean metric** from float32 coordinates. Squared differences are summed in float64 and each length is rounded once to float32. It does not depend on the device or coordinate order, except for sums within float64 rounding error of a float32 rounding boundary or the cutoff.
 - `max_dim` in {0, 1, 2}. H2 is opt-in (`max_dim=2`) and requires n < 65536. `cech_persistence` requires CUDA and has H0 and H1.
 - **Strict filtration**: only simplices with diameter < `max_edge_length` are included.
@@ -214,12 +215,14 @@ quadratically. Neither the diagram API nor pair queries pay for this export.
 
 ## Choosing `max_edge_length`
 
-Two built-in strategies:
+Automatic diagrams on CUDA often need no cutoff, and `math.inf` gives the whole diagram. A cutoff
+helps if loops die much later than most others, with `max_dim=2`,
+with more than 64 coordinates, and for all other backends. Two built-in strategies:
 
 - **`auto_threshold(pts, k=20, percentile=95)`** -- returns the 95th percentile of k-nearest-neighbor distances. Keeps the Rips graph sparse; recommended for d > 3 where distance concentration makes the full complex unnecessary.
 - **`enclosing_radius(pts)`** -- returns min_x max_y d(x, y). With the strict cutoff, use a threshold above this value to include features dying at the radius. Subsampling gives only an estimate.
 
-In high dimensions, pairwise distances concentrate around their mean, so `auto_threshold` with moderate k is usually sufficient to capture all relevant features while keeping memory and runtime manageable.
+In high dimensions, pairwise distances concentrate around their mean, so `auto_threshold` with moderate k usually keeps memory and runtime manageable. Classes that live on at the cutoff have infinite death.
 
 ## Architecture Overview
 
@@ -227,7 +230,7 @@ For persistence diagrams, the execution path depends on the device and dimension
 
 - **Edge enumeration** works on tiles of 32 x 32 pairs of points. For more than about 8,000 points, bounding boxes of spatially sorted blocks rule out distant tiles first. One float32 pass marks the pairs that may be edges, prefix sums give their places in the output, and float64 sums decide.
 - **Automatic CUDA diagrams** for H1 never list the triangles. One Triton program per edge searches the common neighbours of its ends and keeps only what can end a class. For Rips H1 this uses a theorem of [Koyama et al.](https://arxiv.org/abs/2307.16333), and for Čech the balls without inner points. The GPU then finds the spanning forest of the critical edges for H0, writes the boundaries as sums of births and pairs most of them. One CPU thread reduces what is left.
-- **Without a cutoff**, H0 and H1 start from a graph with a small part of all pairs. Once no H1 class is left there, the few later edges that join components complete the diagrams. If a class lives on, for example around outliers or on a large loop, the pairs beyond the graph are searched from coordinates. So a cutoff is rarely needed for speed.
+- **Without a cutoff**, H0 and H1 start from a graph with a small part of all pairs. Once no H1 class is left there, the few later edges that join components complete the diagrams. If a class lives on, for example around outliers or on a large loop, the pairs beyond the graph are searched from coordinates. For Rips filtrations of thick shapes with long loops this takes longer. A torus with noise in four dimensions takes 0.2 s for 10,000 points and 4 s for 20,000.
 - **giotto-ph runs on one thread.** With version 0.2.4 we saw runs on 8 or more threads occasionally lose intervals on a sparse 50,000-point input.
 - **Explicit CUDA diagrams** with `backend="gpu"`, simplex queries and matrix export use the original graph without collapse, and `backend="giotto"`, like `"auto"` for H1 + H2, collapses edges on the GPU before giotto-ph reduces.
 
@@ -264,6 +267,7 @@ and counting visits every triangle outside the timed region.
 |-----------|-------|--------|
 | Edges | at most 2^30 | int32 offsets of the neighbour lists |
 | Neighbours | 32,768 earlier ones at one end of each edge | Widest Triton program. Near neighbours or bit rows settle most edges without this limit. Otherwise `MemoryError` is raised. |
+| Coordinates | 64 for a part of all pairs | With more, the graph has all pairs below the cutoff from the start. Without a cutoff, that fits about 20,000 points on 48 GB. |
 | n for H2 | < 65,536 | 16-bit vertex packing in int64 keys |
 | GPU memory | about 140 bytes per edge | Neighbour lists and their search. Without a cutoff, only a part of the pairs becomes edges. |
 
@@ -295,7 +299,7 @@ and the exact pruning criterion.
 
 ## Warmup
 
-The first call to `rips_persistence` or `cech_persistence` pays Triton JIT compilation costs, plus Numba for the reduction (typically 5--15 seconds depending on GPU and kernel configuration). Subsequent calls reuse cached kernels. All benchmark numbers exclude warmup.
+The first call to `rips_persistence` or `cech_persistence` pays Triton JIT compilation costs, plus Numba for the reduction. That takes about 5 to 15 seconds for each kind of diagram, and later inputs with longer neighbour lists compile a few more kernels. Other calls reuse cached kernels, also from earlier processes. All benchmark numbers exclude warmup.
 
 ## Run the current benchmarks
 

@@ -56,47 +56,37 @@ def join_components(COMPONENT, BEST, NEXT, OUT, JOINS, LONG, n, BLOCK: tl.conste
 
 @triton.jit
 def births_in_boundaries(
-    FACES, TRIANGLES, OUT, COUNT, CAPACITY, nothing, count,
-    SLOTS: tl.constexpr, ROWS: tl.constexpr,
+    FACES, TRIANGLES, OUT, COUNT, CAPACITY, nothing, SLOTS: tl.constexpr,
 ):
-    """Replace the edges of ROWS triangles per program by paths until births are left.
+    """Replace the edges of a triangle by paths until births are left.
 
     Row e of FACES has the two edges that replace e, (e, nothing) for a birth, or nothing
     twice. OUT gets keys ``triangle << 32 | birth`` for births that occur an odd number of
-    times, or a single key ``triangle << 32 | nothing`` if SLOTS may not be enough for a row.
+    times, or a single key ``triangle << 32 | nothing`` if SLOTS may not be enough.
     """
-    row = tl.program_id(0) * ROWS + tl.arange(0, ROWS)
-    slot = tl.arange(0, SLOTS)[None, :] + tl.full((ROWS, 1), 0, tl.int32)
-    edge = tl.load(TRIANGLES + 3 * row[:, None].to(tl.int64) + slot,
-                   (row[:, None] < count) & (slot < 3), nothing).to(tl.int64)
+    row = tl.program_id(0).to(tl.int64)
+    slot = tl.arange(0, SLOTS)
+    edge = tl.load(TRIANGLES + 3 * row + slot, slot < 3, nothing).to(tl.int64)
     a = tl.load(FACES + 2 * edge)
     b = tl.load(FACES + 2 * edge + 1)
+    free = tl.min(tl.where(a == nothing, slot, SLOTS), 0)
     steps = 0
-    long = tl.zeros([ROWS], tl.int1)
-    live = tl.min(b) < nothing
-    while live:
-        # Of one pair per row, both edges are replaced. The second one needs a free slot.
+    while (tl.min(b, 0) < nothing) & (free < SLOTS) & (steps < _STEPS):
+        # Of one pair, both edges are replaced, and the second one goes to a free slot.
         # The last pair goes first, so that few others wait even on very long paths.
-        source = tl.max(tl.where(b < nothing, slot, -1), 1)
-        target = tl.min(tl.where(a == nothing, slot, SLOTS), 1)
-        long = long | ((source >= 0) & (target == SLOTS))
-        take = source[:, None] == slot
-        give = (source[:, None] >= 0) & (target[:, None] == slot)
-        second = tl.sum(tl.where(take, b, 0), 1)
-        edge = tl.where(take, a, second[:, None]).to(tl.int64)
-        a = tl.where(take | give, tl.load(FACES + 2 * edge, take | give, 0), a)
-        b = tl.where(take | give, tl.load(FACES + 2 * edge + 1, take | give, 0), b)
+        last = slot == tl.max(tl.where(b < nothing, slot, -1), 0)
+        edge = tl.where(last, a, tl.sum(tl.where(last, b, 0), 0)).to(tl.int64)
+        last = last | (slot == free)
+        a = tl.where(last, tl.load(FACES + 2 * edge, last, 0), a)
+        b = tl.where(last, tl.load(FACES + 2 * edge + 1, last, 0), b)
+        free = tl.min(tl.where(a == nothing, slot, SLOTS), 0)
         steps += 1
-        live = (tl.min(tl.where(long[:, None], nothing, b)) < nothing) & (steps < _STEPS)
-    long = (long | (tl.min(b, 1) < nothing))[:, None]
+    long = tl.min(b, 0) < nothing
 
     # Of equal births, the first one stays if their number is odd.
-    same = (a[:, :, None] == a[:, None, :]).to(tl.int32)
-    before = tl.where(slot[:, None, :] < slot[:, :, None], same, 0)
-    keep = (a < nothing) & (tl.max(before, 2) == 0) & ((tl.sum(same, 2) & 1) == 1)
-    keep = tl.where(long, slot == 0, keep)
-    at = tl.cumsum(tl.reshape(keep, (SLOTS * ROWS,)).to(tl.int32), 0)
-    base = tl.atomic_add(COUNT, tl.sum(keep.to(tl.int64)), sem="relaxed")
-    at = base + tl.reshape(at, (ROWS, SLOTS)) - 1
-    key = (row[:, None].to(tl.int64) << 32) | tl.where(long, nothing, a)
-    tl.store(OUT + at, key, keep & (at < CAPACITY))
+    same = (a[:, None] == a[None, :]).to(tl.int32)
+    before = tl.sum(tl.where(slot[None, :] < slot[:, None], same, 0), 1)
+    keep = (a < nothing) & (before == 0) & ((tl.sum(same, 1) & 1) == 1)
+    one = tl.where(long, slot == 0, keep).to(tl.int64)
+    at = tl.atomic_add(COUNT, tl.sum(one, 0), sem="relaxed") + tl.cumsum(one, 0) - 1
+    tl.store(OUT + at, (row << 32) | tl.where(long, nothing, a), (one > 0) & (at < CAPACITY))

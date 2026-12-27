@@ -1,4 +1,7 @@
-"""Pairing of H1 births with critical triangles, for Rips and Čech filtrations.
+"""Pairing of births with the simplices that end them, for Rips and Čech filtrations.
+
+The names are those for H1, with edges as births and triangles that end their classes. For
+H2, births are triangles, and tetrahedra or chords take the place of triangles.
 
 Triangles are added in filtration order. Each one ends the youngest class that is left
 in its boundary. The graphics card first removes pairs that are visible in short rows

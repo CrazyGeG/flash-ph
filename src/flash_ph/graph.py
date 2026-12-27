@@ -39,6 +39,7 @@ class Graph(NamedTuple):
     find the edge between two points, see ``lookup_tables``. The table is empty
     for very many points. ``slot`` has the two positions of each edge in the lists
     by index, and ``earlier`` how many neighbours come before each entry there.
+    ``degree`` is the number of neighbours of the point that has the most.
     """
     points: Tensor
     length: Tensor

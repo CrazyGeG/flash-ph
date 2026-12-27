@@ -32,17 +32,19 @@ from flash_ph.late import MAX_AXES, Late, TooMany, emit
 
 # Largest share of the links that a search from coordinates may leave open.
 _LEFT = 1 / 2
-# Dense graphs: points, first edge per point, fewest edges times the degree by which they
-# are too dense for lists, growth between the graphs whose bits are compared, and how
-# many graphs or bytes are held at once.
+# Dense graphs: most points, edges per point of the first graph, fewest edges times the degree
+# by which they are too dense for lists, growth between the graphs whose bits are compared, and
+# how many graphs or bytes are held at once.
 _BIT_POINTS = 32_768
 _BIT_FIRST = 16
 _BIT_WORK = 1 << 26
 _BIT_RATIO = 1.04
 _BIT_GRAPHS = 160
 _BIT_BYTES = 1 << 32
-# Points that a search among all points may mark in one link.
+# Points that a search among all points may mark in one link, and links whose parts may be
+# searched again one by one.
 _MARKED = 8
+_UNSURE = 1000
 
 
 def _add_bits(bits: Tensor, graph: Tensor, i: Tensor, j: Tensor) -> None:
@@ -157,8 +159,7 @@ def _settle_central(graph: Graph, faces: Tensor) -> Tensor | None:
     count = torch.zeros(1, dtype=torch.int64, device=x.device)
     kernels.central_links[(n,)](
         x, graph.near, graph.near_rank, *graph.lookup(), faces, left, count, len(left),
-        n, d, 0, end, margin, short, BY_RANK=False,
-        LOOKUP=len(graph.table) > 0, num_warps=1)
+        n, d, end, margin, short, LOOKUP=len(graph.table) > 0, num_warps=1)
     found = int(count)
     return left[:found] if found <= len(left) else None
 
@@ -251,6 +252,37 @@ class Rips:
         keep = Rips.is_witness(late, i, j, x)
         corners = torch.stack((i, j, x), 1)[keep]
         return corners, pair_squares(late.points, *corners[:, :2].T)
+
+    @staticmethod
+    def critical_triangles(late: Late, pairs: Tensor) -> tuple[Tensor, Tensor]:
+        """Those that may end an H1 class or start an H2 class, or none if all links that are
+        left are connected. The search lists more triangles when unsure."""
+        corners, square = Rips.late_triangles(late, pairs)
+        pairs = corners[:, :2].unique(dim=0)
+        if len(pairs) > _UNSURE:
+            raise TooMany
+        if all(_connected(late, *pair.split(1)) for pair in pairs):
+            return corners[:0], square[:0]
+        return corners, square
+
+
+def _connected(late: Late, p: Tensor, q: Tensor) -> bool:
+    """Whether the link of a pair is connected, by float64 squares of all its points."""
+    def earlier(i, j):
+        square = pair_squares(late.points, i, j)
+        return (square < length) | (square == length) & (late.keys(i, j) < key)
+
+    length, key = pair_squares(late.points, p, q), late.keys(p, q)
+    left = torch.arange(late.n, dtype=torch.int32, device=p.device)
+    left = left[Rips.is_witness(late, p.expand(late.n), q.expand(late.n), left)]
+    seen, left = left[:1], left[1:]
+    while len(seen) and len(left):
+        near = torch.zeros_like(left, dtype=torch.bool)
+        for part in seen.split(max(1, (1 << 24) // len(left))):
+            near |= earlier(part.repeat_interleave(len(left)),
+                            left.repeat(len(part))).view(len(part), -1).any(0)
+        seen, left = left[near], left[~near]
+    return not len(left)
 
 
 def squared(cutoff: float) -> float:

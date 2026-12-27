@@ -226,6 +226,31 @@ def test_late_triangles_match_their_definition(monkeypatch, name):
             extra += len(found) - max(len(parts) - 1, 0)
         # Points that are too close to tell add triangles, which are harmless.
         assert extra <= 5 or name not in ("normal", "circle", "sphere")
+        # For H2, a search in float64 decides which links have several parts.
+        single = torch.tensor([len(parts) <= 1 for parts in links], device="cuda")
+        assert all(rips_h1._connected(late, *pair.split(1)) == one
+                   for pair, one in list(zip(pairs, single.tolist()))[::7])
+        assert not len(Rips.critical_triangles(late, pairs[single])[0])
+        assert single.all() or len(Rips.critical_triangles(late, pairs)[0])
+
+
+def test_cones_leave_room_for_rounding():
+    """A point at 1e-12 of an end sees all of a link, but only by less than float64 can tell."""
+    h, d, t = 10 * 2. ** -29, 2. ** -10, 2. ** -41 + 161 * 2. ** -60
+    x = torch.tensor([[0] * 5, [h, d, 1, 0, 1], [h, d, 1, 1, 0],
+                      [0, 0, t, 2 * t, -t * (1 - 2. ** -14)]], device="cuda")
+    late = Late(Rips, x, 9.)
+    graph = h1._graph(Rips, x, 1.)
+    left = torch.cat([pairs for pairs, _ in late.open_pairs(graph, 1., INF, owner=True)]).tolist()
+    links = {(p, q): rips_h1._connected(late, *torch.tensor([p, q], device="cuda").int().split(1))
+             for p, q in ((0, 1), (0, 2), (1, 2), (1, 3), (2, 3))}
+    assert not all(links.values())
+    assert all(one or [p, q] in left for (p, q), one in links.items())
+    # The same with a second part, so that a graph of some pairs comes first.
+    line = torch.zeros((2300, 5), device="cuda")
+    line[:, 4] = torch.linspace(4, 4.75, 2300)
+    cutoff = math.sqrt(float((x[1].double() - x[3]).square().sum()))
+    assert not len(rips_persistence(torch.cat((x, line)), cutoff)[1])
 
 
 @pytest.mark.parametrize("name", ["round", "circle", "torus", "sphere", "normal"])

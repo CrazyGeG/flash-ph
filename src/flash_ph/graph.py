@@ -108,7 +108,8 @@ class Graph(NamedTuple):
         out = torch.empty_like(i)
         if len(i):
             kernels.pair_ranks[(triton.cdiv(len(i), 128),)](
-                i, j, out, *self.lookup(), len(i), len(self.length), BLOCK=128,
+                i.contiguous(), j.contiguous(), out, *self.lookup(), len(i), len(self.length),
+                BLOCK=128,
                 LOOKUP=len(self.table) > 0)
         return out
 
@@ -162,7 +163,7 @@ def build(
     if len(start):
         kernels.neighbours[(len(start),)](
             tiles.i, tiles.j, tiles.bits, start, offset, ptr, order, vertex, rank, slot)
-    table = torch.full((blocks ** 2 if blocks <= _TABLE_BLOCKS else 0,), -1,
+    table = torch.full((blocks ** 2 if E and blocks <= _TABLE_BLOCKS else 0,), -1,
                        dtype=torch.int32, device=device)
     sides = torch.empty(64 * len(start) if len(table) else 0, dtype=torch.int64, device=device)
     if len(sides):

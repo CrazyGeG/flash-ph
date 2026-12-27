@@ -73,7 +73,7 @@ def test_radius_translation(device):
 
 def test_parallel_forest_pairing(device):
     """Compare parallel H0 pairs to sequential Kruskal, including isolated vertices."""
-    from flash_ph.boruvka import forest_death_ranks, gpu_boruvka_mst
+    from flash_ph.boruvka import forest_death_ranks, spanning_forest
 
     generator = torch.Generator().manual_seed(509)
     for n in (0, 1, 2, 7, 13, 32, 97):
@@ -89,10 +89,8 @@ def test_parallel_forest_pairing(device):
                 roots[roots == younger] = older
 
         i, j = i.int().to(device), j.int().to(device)
-        ranks = torch.arange(len(i), dtype=torch.int32, device=device)
-        mst, comp = gpu_boruvka_mst(i, j, ranks, n)
+        mst = spanning_forest(i, j, n)
         actual = forest_death_ranks(i, j, mst, n)
-        assert torch.equal(comp.cpu(), roots)
         assert torch.equal(mst.cpu(), expected[expected >= 0].sort().values)
         assert torch.equal(actual.cpu(), expected)
 

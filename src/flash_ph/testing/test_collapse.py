@@ -77,8 +77,7 @@ def test_tied_cliques_collapse_in_the_second_pass():
         np.testing.assert_array_equal(a, b)
 
 
-@pytest.mark.parametrize("backend", ["auto", "giotto"])
-def test_default_path_reduces_a_collapsed_graph(monkeypatch, backend):
+def test_giotto_reduces_a_collapsed_graph(monkeypatch):
     import gph
 
     x = _points("sphere", 400, 3, 0).cuda()
@@ -91,7 +90,7 @@ def test_default_path_reduces_a_collapsed_graph(monkeypatch, backend):
         return reduce(dm, **kwargs)
 
     monkeypatch.setattr(gph, "ripser_parallel", record)
-    actual = rips_persistence(x, 0.8, max_dim=2, backend=backend)
+    actual = rips_persistence(x, 0.8, max_dim=2, backend="giotto")
     (kept, collapse, threads), = calls
     assert kept < len(rips_filtration(x, 0.8).edge_i) // 2
     assert (collapse, threads) == (False, 1)

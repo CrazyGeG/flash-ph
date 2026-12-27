@@ -228,14 +228,18 @@ def _keeps_subnormals() -> bool:
     return "enable_reflect_ftz" in CUDAOptions.__dataclass_fields__
 
 
+def free_bytes(device) -> int:
+    """GPU memory that is free or cached by PyTorch."""
+    cached = torch.cuda.memory_reserved(device) - torch.cuda.memory_allocated(device)
+    return torch.cuda.mem_get_info(device)[0] + cached
+
+
 def fits_matrix(points: Tensor) -> bool:
     """Whether a matrix of all lengths takes at most a quarter of the free memory."""
     n, d = points.shape
     if n > MATRIX_POINTS or d > _MATRIX_AXES or not _keeps_subnormals():
         return False
-    device = points.device
-    cached = torch.cuda.memory_reserved(device) - torch.cuda.memory_allocated(device)
-    return 16 * n * n <= torch.cuda.mem_get_info(device)[0] + cached
+    return 16 * n * n <= free_bytes(points.device)
 
 
 def length_matrix(points: Tensor, cutoff: float) -> Tensor:
@@ -270,6 +274,16 @@ def length_matrix(points: Tensor, cutoff: float) -> Tensor:
     return out.fill_diagonal_(math.inf)
 
 
+def lengths(points: Tensor, i: Tensor, j: Tensor, cutoff: float) -> Tensor:
+    """Lengths of distinct pairs i < j in float32, infinite from the cutoff on."""
+    n, d = points.shape
+    if len(i) * d >= _MATRIX_WORK and len(i) >= n * n // 8 and fits_matrix(points):
+        return length_matrix(points, cutoff)[i, j]
+    length = pair_lengths(points, i, j, cutoff)
+    check_finite(length, cutoff)
+    return length.masked_fill_(length < 0, math.inf)
+
+
 def check_finite(length: Tensor, cutoff: float) -> None:
     """Finite float32 points can be farther apart than float32 can express."""
     if cutoff > torch.finfo(torch.float32).max and length.isinf().any():
@@ -278,7 +292,7 @@ def check_finite(length: Tensor, cutoff: float) -> None:
 
 def check_count(edges: int, max_edges: int | None = None) -> None:
     if max_edges is not None and edges > max_edges:
-        raise MemoryError("Rips graph exceeds max_simplices")
+        raise MemoryError(f"more than {max_edges} edges exceed max_simplices or the memory")
     if 2 * edges > _INT32_MAX:
         raise OverflowError("Rips adjacency offsets exceed int32")
 
@@ -287,7 +301,7 @@ def edge_list(
     points: Tensor, cutoff: float, max_edges: int | None = None,
 ) -> tuple[Tensor, Tensor, Tensor]:
     """All pairs i < j with a length below the cutoff, in no particular order."""
-    n, d = points.shape
+    n = len(points)
     if n < 2 or cutoff == 0:
         i = torch.empty(0, dtype=torch.int32, device=points.device)
         return i, i, points.new_empty(0)
@@ -295,13 +309,9 @@ def edge_list(
     x = points if order is None else points[order]
     tiles, marked, unclear = near_tiles(x, cutoff, max_edges)
     i, j = tile_pairs(tiles)
-    if marked * d >= _MATRIX_WORK and marked >= n * n // 8 and fits_matrix(points):
-        length = length_matrix(x, cutoff)[i, j]
-    else:
-        length = pair_lengths(x, i, j, cutoff)
-        check_finite(length, cutoff)
+    length = lengths(x, i, j, cutoff)
     if unclear:
-        keep = (length >= 0) & (length < math.inf)
+        keep = length < math.inf
         i, j, length = i[keep], j[keep], length[keep]
         check_count(len(i), max_edges)
     if order is not None:

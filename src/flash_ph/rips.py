@@ -2,7 +2,7 @@
 
 Edges come from Triton tiles on CUDA (``edges.py``) or from row tiles on the CPU.
 They are sorted by length, then colex, and stored with a per-vertex adjacency.
-Automatic H0 and H1 diagrams on CUDA use the lists in ``rips_graph.py`` instead.
+Automatic diagrams on CUDA use the lists in ``graph.py`` instead.
 """
 from __future__ import annotations
 

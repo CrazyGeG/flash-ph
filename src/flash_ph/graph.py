@@ -1,4 +1,4 @@
-"""Neighbour lists of a Rips graph for H0 and H1 on CUDA.
+"""Neighbour lists of a graph for persistence on CUDA.
 
 Only the edge lengths are sorted globally. The bits of the tiles give each
 position in the lists by vertex, and each list is sorted by rank on its own.
@@ -15,6 +15,8 @@ import triton
 from flash_ph.edges import Tiles, check_count, screened, tile_pairs
 from flash_ph.kernels import tiles as kernels
 
+# Lanes of the searches in lists. An edge needs one per earlier neighbour of an end.
+_WIDTHS = (32, 64, 128, 256, 512, 1024, 2048, 4096, 8192, 16384, 32768)
 # Longest neighbour lists for each kernel that sorts them.
 _ROWS = (64, 128, 256, 512, 1024, 2048, 4096)
 # Up to this many blocks of 32 points, a table with an entry for any two of them
@@ -77,29 +79,55 @@ class Graph(NamedTuple):
                 BLOCK=256)
         return out
 
-    def axes(self, begin: int, end: int) -> tuple[Tensor, float, float] | None:
+    def axes(self) -> tuple[Tensor, float, float] | None:
         """Coordinates for float32 tests of links, if they are faster than lists.
 
         Returns one row per axis, scaled so that the edges are not longer than 1, the
         relative error margin of the tests, and half the square of the shortest
         length for which it holds (see ALGORITHM.md).
         """
-        d = self.points.shape[1]
-        if d > _AXES or end - begin < _AXES_EDGES:
+        if self.points.shape[1] > _AXES or len(self.length) < _AXES_EDGES:
             return None
-        longest = max(float(self.length[end - 1]), 2.0 ** -149)
+        longest = max(float(self.length[-1]), 2.0 ** -149)
         x, *_ = screened(self.points, longest)
         if x.dtype != torch.float32:
             return None
         # Products of shorter lengths may underflow, and lengths below 2**-126 are
         # stored with fewer digits, so that their order may differ from that here.
         shortest = max(2.0 ** -39, 2.0 ** (-125 - math.frexp(longest)[1]))
-        return x, (8 * d + 64) * 2.0 ** -24, shortest ** 2 / 2
+        return x, (8 * len(x) + 64) * 2.0 ** -24, shortest ** 2 / 2
 
     def lookup(self) -> tuple:
         """Arguments for the kernels that look up edges."""
         return (self.table, self.sides, self.ptr, self.vertex, self.rank,
                 triton.cdiv(self.n, 32), self.degree.bit_length())
+
+    def ranks(self, i: Tensor, j: Tensor) -> Tensor:
+        """Ranks of listed pairs, or -1 for those that are no edges."""
+        out = torch.empty_like(i)
+        if len(i):
+            kernels.pair_ranks[(triton.cdiv(len(i), 128),)](
+                i, j, out, *self.lookup(), len(i), len(self.length), BLOCK=128,
+                LOOKUP=len(self.table) > 0)
+        return out
+
+    def by_width(self, rows: Tensor):
+        """Yield (order, options) for a kernel with one lane per entry of a list.
+
+        ``order`` selects rows of ``rows`` with lists of at most ``WIDTH`` entries.
+        """
+        widths = torch.tensor(_WIDTHS, dtype=torch.int32, device=rows.device)
+        kind = torch.searchsorted(widths, rows[:, 3].contiguous()).to(torch.uint8)
+        kind, order = kind.sort(stable=True)
+        kinds = torch.arange(len(_WIDTHS), dtype=torch.uint8, device=rows.device)
+        stops = torch.searchsorted(kind, kinds, right=True).tolist()
+        if stops[-1] < len(rows):
+            raise MemoryError("Too many points are close to each other for an exact link search")
+        for width, begin, end in zip(_WIDTHS, [0] + stops, stops):
+            if begin < end:
+                yield order[begin:end], dict(
+                    WIDTH=width, num_warps=min(32, max(1, width // 128)),
+                    LOOKUP=len(self.table) > 0)
 
 
 def build(

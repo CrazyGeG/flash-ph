@@ -112,6 +112,7 @@ def sorted_edges(
     return i[order], j[order], dist[order]
 
 
+@torch.no_grad()
 def rips_filtration(
     points: Tensor,
     max_edge_length: float,

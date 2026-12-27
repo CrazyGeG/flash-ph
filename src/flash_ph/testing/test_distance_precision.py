@@ -144,6 +144,28 @@ def test_threshold_helpers_at_extreme_scales(device, scale):
 def test_cech_h0_does_not_depend_on_max_dim():
     from flash_ph import cech_persistence
 
-    for x, r in ((SQUARE * 1.5e19, INF), (SQUARE * 2.0 ** -80, INF), (SQUARE, 0.500000004)):
+    pair, twice = SQUARE[::2], SQUARE[:2].repeat(2, 1)
+    half = math.sqrt(2) / 2
+    clouds = [
+        (SQUARE * 1.5e19, INF), (SQUARE * 2.0 ** -80, INF), (SQUARE, 0.500000004),
+        # The square of the diagonal is below (2r)^2, but both roots round to 2r.
+        (pair, half), (pair, math.nextafter(half, 0)), (pair, math.nextafter(half, 1)),
+        # Repeated points meet at any positive radius.
+        (twice, 1e-200), (twice, 5e-324), (twice * 1e38, 1e-300), (twice, 0.)]
+    g = torch.Generator().manual_seed(0)
+    for d in (1, 2, 3, 7, 30):
+        x = torch.rand(60, d, generator=g)
+        length = torch.cdist(x.double(), x.double()).flatten()
+        clouds += [(x, float(length[k]) / 2) for k in (1, 70, 1234)]
+    for x, r in clouds:
         x = x.cuda()
         assert torch.equal(cech_persistence(x, r, max_dim=0)[0], cech_persistence(x, r)[0])
+    assert cech_persistence(pair.cuda(), half)[0][:, 1].tolist() == [_round(half), INF]
+    assert cech_persistence(twice.cuda(), 1e-200)[0][:, 1].tolist() == [0, 0, INF, INF]
+
+
+@every_device
+def test_filtration_of_gradient_tracked_points(device):
+    x = torch.tensor([[0.], [1.]], requires_grad=True)
+    f = rips_filtration(x.to(device), 2.)
+    assert f.edge_dist.tolist() == [1.] and not f.edge_dist.requires_grad

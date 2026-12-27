@@ -44,6 +44,8 @@ _BIT_BYTES = 1 << 30
 _CAPACITY = 1 << 16
 # Points in the sample that predicts when long classes die.
 _SAMPLE = 512
+# Critical triangles in all, which the reduction numbers with int32.
+_MAX_TRIANGLES = (1 << 31) - 1
 # Boundary entries held at once.
 _MAX_ENTRIES = 1 << 27
 
@@ -110,6 +112,7 @@ def _settle_connected(graph: Graph, faces: Tensor, begin: int, end: int) -> bool
             WORDS=lanes, TRIES=40, EXACT=False, num_warps=max(1, lanes // 256),
         )
         base = bits[-1:].clone()
+        del bits
     left = _unsettled(faces, first, end)
     if len(left):
         kernels.connected_links[(len(left),)](
@@ -129,7 +132,7 @@ def _critical_triangles(graph: Graph, faces: Tensor, begin: int, end: int) -> Te
 
     Fills their rows of ``faces`` with the other two edges of their first
     triangle, or -1. Returns critical triangles as sorted rows of edges, last
-    edge first, or None if a link is too wide.
+    edge first, or None if a link is too wide or they are too many.
     """
     # Programs that run together then read the same neighbour lists.
     todo, size = graph.order, graph.order_size
@@ -149,7 +152,7 @@ def _critical_triangles(graph: Graph, faces: Tensor, begin: int, end: int) -> Te
     steps = graph.degree.bit_length()
     capacity = max(_CAPACITY, len(todo) // 4)
     while True:
-        count = torch.zeros(1, dtype=torch.int32, device=todo.device)
+        count = torch.zeros(1, dtype=torch.int64, device=todo.device)
         out = torch.empty((capacity, 3), dtype=torch.int32, device=todo.device)
         for width, start, stop in zip(_WIDTHS, [0] + stops, stops):
             if start < stop:
@@ -161,6 +164,8 @@ def _critical_triangles(graph: Graph, faces: Tensor, begin: int, end: int) -> Te
         found = int(count)
         if found <= capacity:
             break
+        if found > _MAX_TRIANGLES:
+            return None
         capacity = found
     out = out[:found]
     return out[(out[:, 0].long() << 32 | out[:, 1]).argsort()]
@@ -225,7 +230,7 @@ def rips_h0_h1(points: Tensor, cutoff: float) -> tuple[Tensor, Tensor] | None:
     """Lengths at which components merge, ascending, and the unsorted H1 diagram.
 
     Returns None if some edge has more than 16,384 earlier neighbours at both
-    ends and bit rows do not settle its link.
+    ends and bit rows do not settle its link, or for 2**31 critical triangles.
     """
     n, device = points.shape[0], points.device
     source = find_prefixes(points, cutoff)
@@ -245,7 +250,7 @@ def rips_h0_h1(points: Tensor, cutoff: float) -> tuple[Tensor, Tensor] | None:
             known, faces = faces, late.new_empty((nothing + 1, 2))
             faces[:begin] = known[:begin]
         found = _critical_triangles(graph, faces, begin, end)
-        if found is None:
+        if found is None or count + len(found) > _MAX_TRIANGLES:
             return None
         open_ = torch.cat((open_, (faces[begin:end, 0] < 0).nonzero()[:, 0] + begin))
         keep = late_length >= limit

@@ -79,20 +79,22 @@ The automatic CUDA pipeline enumerates and sorts the edges on the GPU. H1 reques
 ### Stage 1: Edges from Tiles
 
 Points are cut into blocks of 32. A tile is a pair of blocks with its
-$32 \times 32$ pairs of points, and one Triton program handles one tile. No
-distance between two points is computed twice.
+$32 \times 32$ pairs of points, and one Triton program handles one tile. One pass
+screens each tile. Only pairs that pass are computed again, exactly.
 
 1. **Boxes.** With more than 32,768 tiles, the points are first sorted along a
    Z-curve through their five widest axes. One program compares the bounding boxes
    of $32 \times 32$ pairs of blocks. The gap between two boxes is at most each
    distance between their points, and it has the same relative rounding error.
-   Tiles with a gap above $\varepsilon$ are never visited. For 200,000 points in
+   Tiles whose gap exceeds $\varepsilon$ by more than that are never visited. For 200,000 points in
    the unit square and $\varepsilon = 0.012$, 80 thousand of 19.5 million remain.
 2. **Bits.** Squared distances are summed in float32. Each pair gets a bit unless
    its square exceeds $\varepsilon^2$ by more than the rounding error. A tile
    stores 32 words and the number of bits per row and column. Empty tiles are
-   dropped. The edge budget and the index range are checked before any edge is
-   written.
+   dropped. The pairs that must be edges are checked against the edge budget and
+   the index range before any edge is written, and the final edges once more. If
+   more than $2^{24}$ pairs are too close to $\varepsilon$ for float32, float64 sums
+   decide the bits, so that such pairs cannot outnumber the edges by far.
 3. **Edges.** Prefix sums of the counts give each tile its place in the output, and
    a second program expands the bits. The order is always the same, and no output
    size has to be guessed.
@@ -108,7 +110,8 @@ index and by edge rank. Diagrams do not depend on the names of the points, so th
 spatial order stays. Only the lengths are sorted globally. The counts of a row,
 added up over the tiles of its block, give the position of every entry in the lists
 by index. Each list is then sorted by rank on its own, in the registers of one
-program with up to 4,096 lanes. Neighbours in space are close in memory, so most
+program with up to 4,096 lanes. If a point has more neighbours, one global sort
+replaces this. Neighbours in space are close in memory, so most
 accesses are local. For 9 million edges this takes 13 ms on an A40. Two global
 sorts of the 18 million entries took 45 ms.
 
@@ -192,8 +195,8 @@ million edges and 2.6 billion triangles. The first pass leaves 0.2% of the edges
 it tests, and 1,356 triangles are critical.
 
 **The small matrix.** Rule 2 is applied to the boundaries of the critical triangles
-until only births and forest edges are left. Each round takes three steps for all
-entries at once, then equal entries cancel. Forest edges are paired in H0 and drop
+until only births and forest edges are left. Each round takes three to six steps for
+all entries at once, then equal entries cancel. Forest edges are paired in H0 and drop
 out. This is the gradient flow of a discrete Morse function, as in the distilled
 filtration of Koyama, Robins and Turner
 ([arXiv:2412.07805](https://arxiv.org/abs/2412.07805)). The result has a row per
@@ -226,7 +229,8 @@ known. This applies to more than 1.5 million edges that make up at least 1/16 of
 pairs.
 
 1. Tiles fill a matrix with all lengths (Section 8).
-2. The first prefix has at least 24 edges per point. One program per point $a$ finds
+2. The first prefix has about 24 edges per point, estimated from a sample of the
+   lengths, or more if many lengths are equal. One program per point $a$ finds
    the open edges after it. It takes the nearest point $b$ that is left and drops
    every $c$ with $|bc| < |ac|$, because $b$ lies in the link of $ac$. An open edge is
    taken at both ends. In low dimension a point takes 3 to 5 others, in the
@@ -261,8 +265,8 @@ each edge's ends, and sort them by their last edge and third vertex. For each ed
 outside the forest, the first incident triangle is compared with the edge. If the
 edge is its last one, the two are an apparent pair. The other columns are reduced
 by cohomology in reverse filtration order, with sorted supports that are combined
-by symmetric difference. There is no triangle limit, but stored columns beyond
-100 million entries raise `MemoryError`.
+by symmetric difference. Three int32 offsets per triangle limit their number to
+$(2^{31}-1)/3$. Stored columns beyond 100 million entries raise `MemoryError`.
 
 The standalone H1 apparent query can skip triangle enumeration. For a
 fixed edge uv, find the first common neighbour w for which both uw and vw
@@ -376,8 +380,8 @@ tied, also at the cutoff.
 
 | Stage | CPU (ripser) | flash-ph | Improvement |
 |-------|-------------|----------|-------------|
-| Edge enumeration | $O(n^2 d)$ | $O(n^2 d / B^2)$ for boxes, $O(B^2 d)$ per remaining tile | Far tiles are skipped, each distance is computed once |
-| Neighbour lists | — | one float32 sort of $E$ lengths, then one sort per list | No global sort of $2E$ entries |
+| Edge enumeration | $O(n^2 d)$ | $O(n^2 d / B^2)$ for boxes, $O(B^2 d)$ per remaining tile | Far tiles are skipped, pairs that pass are computed again in float64 |
+| Neighbour lists | — | one float32 sort of $E$ lengths, then one sort per list | No global sort of $2E$ entries for degrees up to 4,096 |
 | H0 forest | $O(E \log E)$ serial | $O(\log n)$ edge-selection rounds plus contraction passes | Parallel component minima |
 | Links (H1) | implicit | one Triton program per edge, $O(\bar{d} \log \bar{d})$ or $O(n / 32)$ per step | No list of triangles |
 | Edge collapse (H1 + H2) | — | one Triton program per edge, about 64 blocks | GPU parallel |
@@ -440,16 +444,18 @@ For the Clifford torus $T^2 \subset \mathbb{R}^4$ with $n=500$:
 
 ### GPU Memory
 
-Each launch over tiles handles at most $2^{20}$ of them, which need 200 bytes each,
-**200 MiB** in all. Afterwards only tiles with a marked pair are kept. This bound
-excludes framework scratch space, inputs, outputs and downstream allocations.
+Each launch over tiles or boxes handles at most $2^{20}$ of them, which need 200
+bytes each, **200 MiB** in all. Afterwards only tiles with a marked pair are kept.
+This bound excludes framework scratch space, inputs, outputs and downstream
+allocations. Pairs of boxes need another 8 bytes per $2^{20}$ pairs of points, which
+is 0.4 GB for 10 million points.
 
 The edge list and CSR adjacency require $O(n+E)$ storage. The neighbour lists
 of automatic H1 diagrams take about 100 bytes per edge while they are built. On
 dense graphs of up to 32,768 points, a matrix of $n^2$ float32 lengths is used if it
 takes at most a quarter of the free memory, and then only the edges of the prefix
-count. The bit rows of Stage 3 need a matrix of $n^2$ int32 edge ranks and up to
-1 GiB. CPU simplex pairs store four int32 arrays of
+count. The prefix is not bounded: if all lengths are equal, it is the whole graph.
+The bit rows of Stage 3 need a matrix of $n^2$ int32 edge ranks and about 1 GiB. CPU simplex pairs store four int32 arrays of
 length $T$ and a cofacet table with $3T$ entries. Explicit CUDA reduction
 has additional costs for sparse supports, simplex keys and requested outputs.
 
@@ -526,8 +532,8 @@ For large-scale manifold data where global topology matters, use the **Flood com
 #### Hard Constraints
 
 1. **H2 vertex limit**: $n < 65{,}536$ (16-bit packing in int64 keys). Does not apply to H0/H1.
-2. Automatic H1 diagrams on CUDA have no triangle limit. Each edge needs an end with at most 16,384 earlier neighbours, unless bit rows settle its link (Stage 3). Otherwise H1 falls back to giotto-ph. CPU simplex-pair queries have no triangle limit either, but raise `MemoryError` if stored columns exceed 100 million entries. The CUDA link scanner and giotto-ph follow separate paths.
-3. CSR adjacency uses signed int32 offsets and requires $2E \leq 2^{31}-1$. Available memory can impose a tighter limit.
+2. Automatic H1 diagrams on CUDA allow $2^{31}-1$ critical triangles, but there is no limit for others. Each edge needs an end with at most 16,384 earlier neighbours, unless bit rows settle its link (Stage 3). Otherwise H1 falls back to giotto-ph. CPU simplex-pair queries raise `OverflowError` above $(2^{31}-1)/3$ triangles and `MemoryError` if stored columns exceed 100 million entries. The CUDA link scanner and giotto-ph follow separate paths.
+3. CSR adjacency uses signed int32 offsets and requires $2E \leq 2^{31}-1$. For automatic H1, up to $2^{24}$ pairs near the cutoff count as well. Available memory can impose a tighter limit.
 
 ## 7. Historical roofline analysis (A100-80GB, automatic backend)
 
@@ -609,11 +615,12 @@ round to the same float32 value during conversion remain indistinguishable.
   value orders the edges, goes to every reducer and is the reported endpoint.
 - Rounding is monotone, so the diagram is that of the float64 lengths with
   rounded endpoints. Bars whose endpoints then agree have zero length.
-- Equal lengths stay equal if their squared sums are exact in float64, for
-  example for integer coordinates below $2^{24}$ in moderate dimension. Other
-  sums carry a relative error of about $d \cdot 2^{-53}$, which can matter for
-  exact ties and at the cutoff.
-- Edges of equal length are ordered by their colex index.
+- Equal lengths stay equal if all partial sums of squares are exact in float64,
+  for example integers below $2^{53}$. Other sums carry a relative error of about
+  $d \cdot 2^{-53}$ and depend on the order of the coordinates, which can matter
+  for exact ties and at the cutoff.
+- Edges of equal length are ordered by their colex index. Automatic H1 uses the
+  order of the tiles instead, which does not change the diagram.
 
 **Lengths from float32 arithmetic.** On many GPUs float64 is 32 to 64 times slower
 than float32. That does not matter for the few pairs of a sparse graph. The matrix of

@@ -19,8 +19,9 @@ def tile_bits(
     """Mark the pairs of each tile with a squared distance of at most ``above``.
 
     LOW and HIGH hold the corners of boxes, one axis after the other, or the
-    same points twice, in float32 or float64. BITS gets a word per row of the tile, COUNTS the pairs
-    per column and then per row. UNCLEAR counts squares above ``below``.
+    same points twice, in float32 or float64. BITS gets a word per row of the
+    tile, COUNTS the pairs per column and then per row. UNCLEAR counts marked
+    squares above ``below``.
     """
     t = tl.program_id(0)
     lane = tl.arange(0, 32)
@@ -71,6 +72,26 @@ def matrix_bits(M, TI, TJ, BITS, COUNTS, SIZE, n, limit):
     pair = (i[:, None] < j[None, :]) & (j[None, :] < n)
     pair = pair & (tl.load(M + i[:, None] * n + j[None, :], pair, float("inf")) < limit)
     _store_bits(pair, BITS, COUNTS, SIZE, t)
+
+
+@triton.jit
+def exact_bits(X, TI, TJ, BITS, COUNTS, SIZE, CUTOFF, n, d):
+    """Mark the pairs of each tile whose reference length is below the cutoff.
+
+    The sums are those of ``pair_lengths``, with the same options.
+    """
+    t = tl.program_id(0)
+    lane = tl.arange(0, 32)
+    i = tl.load(TI + t) * 32 + lane
+    j = tl.load(TJ + t) * 32 + lane
+    total = tl.zeros([32, 32], tl.float64)
+    for k in range(d):
+        a = tl.load(X + i.to(tl.int64) * d + k, i < n, 0.0).to(tl.float64)
+        b = tl.load(X + j.to(tl.int64) * d + k, j < n, 0.0).to(tl.float64)
+        delta = a[:, None] - b[None, :]
+        total += delta * delta
+    pair = (i[:, None] < j[None, :]) & (j[None, :] < n)
+    _store_bits(pair & (tl.sqrt(total) < tl.load(CUTOFF)), BITS, COUNTS, SIZE, t)
 
 
 @triton.jit

@@ -23,6 +23,8 @@ from flash_ph.kernels import tiles as kernels
 ALL_TILES = 1 << 15
 # Tiles per launch. Each needs 200 bytes until the empty ones are dropped.
 _MAX_TILES = 1 << 20
+# Marked pairs near the cutoff that may be listed before float64 decides.
+_MAX_UNCLEAR = 1 << 24
 # Points in a matrix of all lengths, and axes its error bound is proved for.
 MATRIX_POINTS = 1 << 15
 _MATRIX_AXES = 10_000
@@ -104,6 +106,8 @@ def _screened(points: Tensor, cutoff: float) -> tuple[Tensor, float, float]:
     for tiny coordinates that cannot matter then. Coordinates that would overflow
     are returned in float64.
     """
+    # Distinct float32 numbers differ by at least 2**-149.
+    cutoff = max(cutoff, 2.0 ** -149)
     largest = float(points.abs().max())
     exponent = -math.frexp(cutoff if cutoff < math.inf else largest)[1]
     x = points.T.contiguous()
@@ -115,7 +119,11 @@ def _screened(points: Tensor, cutoff: float) -> tuple[Tensor, float, float]:
 def near_tiles(
     points: Tensor, cutoff: float, max_edges: int | None = None,
 ) -> tuple[Tiles, int, int]:
-    """Tiles that mark all edges, the marked pairs, and those that may be no edges."""
+    """Tiles that mark all edges, the marked pairs, and those that may be no edges.
+
+    Float32 sums cannot decide pairs near the cutoff. If there are many, float64
+    sums do, so that they cannot outnumber the edges by far.
+    """
     n, d = points.shape
     device = points.device
     x, below, above = _screened(points, cutoff)
@@ -130,17 +138,28 @@ def near_tiles(
         # A gap between boxes has the same relative error as a coordinate difference.
         corners = torch.cat((x, x[:, -1:].expand(-1, 32 * blocks - n)), 1)
         corners = corners.view(d, blocks, 32)
-        outer = mark(corners.amin(2), corners.amax(2), blocks,
-                     *_upper(triton.cdiv(blocks, 32), device), above, True)
-        tiles = map(tile_pairs, _slabs(outer))
+        low, high = corners.amin(2), corners.amax(2)
+        pairs = (v.split(_MAX_TILES) for v in _upper(triton.cdiv(blocks, 32), device))
+        outer = (mark(low, high, blocks, i, j, above, True) for i, j in zip(*pairs))
+        tiles = map(tile_pairs, _slabs(Tiles(*map(torch.cat, zip(*outer)))))
     else:
         tiles = [_upper(blocks, device)]
-    parts, marked = [], 0
+    limit = torch.tensor([cutoff], dtype=torch.float64, device=device)
+    parts, marked, unsure = [], 0, 0
     for i, j in tiles:
-        parts.append(mark(x, x, n, i, j, below, False))
-        marked += int(parts[-1].size.sum())
-        check_count(marked - int(unclear), max_edges)
-    return Tiles(*map(torch.cat, zip(*parts))), marked, int(unclear)
+        part = mark(x, x, n, i, j, below, False)
+        found = int(unclear)
+        if found > _MAX_UNCLEAR:
+            part = _mark(lambda grid, *tiles: kernels.exact_bits[grid](
+                points.contiguous(), *tiles, limit, n, d, enable_fp_fusion=False),
+                part.i, part.j)
+            unclear.fill_(unsure)
+        else:
+            unsure = found
+        parts.append(part)
+        marked += int(part.size.sum())
+        check_count(marked - unsure, max_edges)
+    return Tiles(*map(torch.cat, zip(*parts))), marked, unsure
 
 
 def matrix_tiles(matrix: Tensor, limit: float) -> Tiles:
@@ -189,10 +208,18 @@ def pair_lengths(points: Tensor, i: Tensor, j: Tensor, cutoff: float) -> Tensor:
     return out
 
 
+@lru_cache(maxsize=None)
+def _keeps_subnormals() -> bool:
+    """Whether kernels can keep subnormal numbers. Older versions of Triton cannot."""
+    from triton.backends.nvidia.compiler import CUDAOptions
+
+    return "enable_reflect_ftz" in CUDAOptions.__dataclass_fields__
+
+
 def fits_matrix(points: Tensor) -> bool:
     """Whether a matrix of all lengths takes at most a quarter of the free memory."""
     n, d = points.shape
-    if n > MATRIX_POINTS or d > _MATRIX_AXES:
+    if n > MATRIX_POINTS or d > _MATRIX_AXES or not _keeps_subnormals():
         return False
     device = points.device
     cached = torch.cuda.memory_reserved(device) - torch.cuda.memory_allocated(device)

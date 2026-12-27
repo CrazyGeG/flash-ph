@@ -40,6 +40,6 @@ def test_triangle_order_beyond_the_int64_colex_range():
     ptr = torch.cat((torch.zeros(1, dtype=torch.long), source.bincount(minlength=n).cumsum(0)))
     values = torch.ones(5)
     f = RipsFiltration(edges[:, 0], edges[:, 1], values, ptr.int(), target[order],
-                       ranks.repeat(2)[order], values.repeat(2)[order], n)
+                       ranks.repeat(2)[order], n)
     (_, _, third), _, order = _ranked_triangles(f)
     assert third[order].tolist() == [2, far]

@@ -61,9 +61,9 @@ The automatic CUDA pipeline enumerates and sorts the edges on the GPU. H1 reques
                     └────────────────┬─────────────────┘
                                      │
                     ┌────────────────▼─────────────────┐
-         Stage 1    │   Triton Edge Kernel             │  O((n/B)²) tiles
+         Stage 1    │   Boxes, then 32 × 32 tiles      │  far tiles skipped
                     │   threshold: dist < ε            │  sparse output
-                    │   → E edges, CSR adjacency       │
+                    │   → edges, neighbour lists       │
                     └───────┬──────────────────┬───────┘
                          H1 │                  │ H1 + H2
           ┌─────────────────▼───────┐  ┌───────▼─────────────────┐
@@ -76,23 +76,41 @@ The automatic CUDA pipeline enumerates and sorts the edges on the GPU. H1 reques
           └─────────────────────────┘  └─────────────────────────┘
 ```
 
-### Stage 1: GPU Edge Enumeration
+### Stage 1: Edges from Tiles
 
-Triton computes Euclidean distances in $32 \times 32$ tiles.
-Only entries with $i < j$ and $d(x_i,x_j) < \varepsilon$ qualify. The kernels
-sum squares in float32 and repeat a tile in float64 only if a pair lies within
-the rounding error of the cutoff. The lengths of the emitted edges are then
-computed in float64.
-The kernel visits the upper triangle in row-major slabs of at most
-$2^{20}$ tiles. A slab can cover several rows or part of one wide row.
+Points are cut into blocks of 32. A tile is a pair of blocks with its
+$32 \times 32$ pairs of points, and one Triton program handles one tile. No
+distance between two points is computed twice.
 
-1. Count each tile's qualifying edges and sum the slab totals in int64 on the device.
-2. Read the total once and check the edge budget and CSR index capacity before allocating output.
-3. For a single slab, reuse its counts. For larger grids, recount each slab and scan its counts with the preceding slab's end offset. This keeps the offsets on device and preserves tile order.
-4. Skip empty tiles during emission. Within each remaining tile, a prefix scan assigns distinct output positions to qualifying pairs.
+1. **Boxes.** With more than 32,768 tiles, the points are first sorted along a
+   Z-curve through their five widest axes. One program compares the bounding boxes
+   of $32 \times 32$ pairs of blocks. The gap between two boxes is at most each
+   distance between their points, and it has the same relative rounding error.
+   Tiles with a gap above $\varepsilon$ are never visited. For 200,000 points in
+   the unit square and $\varepsilon = 0.012$, 80 thousand of 19.5 million remain.
+2. **Bits.** Squared distances are summed in float32. Each pair gets a bit unless
+   its square exceeds $\varepsilon^2$ by more than the rounding error. A tile
+   stores 32 words and the number of bits per row and column. Empty tiles are
+   dropped. The edge budget and the index range are checked before any edge is
+   written.
+3. **Edges.** Prefix sums of the counts give each tile its place in the output, and
+   a second program expands the bits. The order is always the same, and no output
+   size has to be guessed.
+4. **Lengths.** Float64 sums over the marked pairs decide which of them are edges
+   and give the lengths (Section 8).
 
-Sorting the edges gives their filtration ranks. A CSR adjacency table stores
-each edge in both endpoint rows, with neighbours sorted by vertex index.
+Pair queries, matrix export and H1 + H2 name the points as in the input. They sort
+the edges by length, then colex, and store a CSR adjacency with neighbours sorted
+by vertex index.
+
+**Neighbour lists for automatic H1.** Stage 3 needs the neighbours of each point by
+index and by edge rank. Diagrams do not depend on the names of the points, so the
+spatial order stays. Only the lengths are sorted globally. The counts of a row,
+added up over the tiles of its block, give the position of every entry in the lists
+by index. Each list is then sorted by rank on its own, in the registers of one
+program with up to 4,096 lanes. Neighbours in space are close in memory, so most
+accesses are local. For 9 million edges this takes 13 ms on an A40. Two global
+sorts of the 18 million entries took 45 ms.
 
 ### Stage 2: Borůvka spanning forest and H0 pairs
 
@@ -156,7 +174,8 @@ lanes hold the earlier neighbours of the end that has fewer of them, nearest
 first. Binary searches in sorted neighbour lists decide which lanes are joined
 to a given vertex. The search starts at the vertex $x$ whose longer edge to $a$
 or $b$ is shortest. It usually sees most of the link, so few steps are needed.
-Edges are grouped by list length, from 32 to 16,384 lanes.
+Edges are grouped by list length, from 32 to 16,384 lanes, and follow the order of
+the tiles within a group.
 
 **Dense graphs.** Without a cutoff, links have up to $n - 2$ vertices, but almost
 all are connected. For up to 32,768 points, rows of adjacency bits prove this
@@ -188,11 +207,49 @@ word, which matters most for points on high-dimensional spheres. For 29,339
 conformations of a ring of 11 atoms with 2.5 million edges, the matrix has 48,641
 columns, 102,332 rows and 468,589 entries.
 
-**Stopping early.** Edges with a nonempty link start nothing. Let $L$ be the last
-edge with an empty link. After $L$, H1 classes can only die. If none is left at
-the end of a longer prefix, later edges cannot change the diagram. For more than
-2 million edges, the first $2(L+1)$ are searched before the others, then longer
-prefixes. Links and boundaries are kept, so an unsuccessful prefix costs little.
+**Stopping early.** Call an edge open if its link is empty. If all lengths differ,
+the open edges form the relative neighbourhood graph. Only they join components or
+start H1 classes. Koyama et al. count them to stop once all classes are dead. We
+apply the same idea to a prefix of the filtration:
+
+> If a prefix has no H1 class left, and every later open edge joins two components,
+> then no class starts after it. Its H1 diagram is that of the whole filtration, and
+> only these open edges still change H0.
+
+An edge with a nonempty link maps H1 onto H1, so zero stays zero. An open edge that
+joins two components adds no cycle. The second case matters in practice: the longest
+open edges often join an outlier or a distant cluster. Whether a later open edge joins
+components is decided by a union-find over all open edges.
+
+For dense graphs on up to 32,768 points, no edge is listed or sorted before this is
+known. This applies to more than 1.5 million edges that make up at least 1/16 of all
+pairs.
+
+1. Tiles fill a matrix with all lengths (Section 8).
+2. The first prefix has at least 24 edges per point. One program per point $a$ finds
+   the open edges after it. It takes the nearest point $b$ that is left and drops
+   every $c$ with $|bc| < |ac|$, because $b$ lies in the link of $ac$. An open edge is
+   taken at both ends. In low dimension a point takes 3 to 5 others, in the
+   high-dimensional clouds we tried 13 to 23. A test against all points then leaves
+   the open edges.
+3. Classes tend to die soon after the last open edge. So the prefix is extended to
+   twice as many edges as there are up to it, unless leaving out the last $n/64$ open
+   edges makes the prefix much shorter.
+4. Only the edges of the prefix are listed, sorted and searched.
+
+For 3,000 points on a sphere without a cutoff, that is 2% of 4.5 million edges.
+On 32,000 points with 512 million pairs, H0 and H1 take 0.1 s on an A40.
+
+If the condition fails, a longer prefix follows, and links and boundaries are kept. It
+covers the last edge that starts a class. If the classes that are left started long
+ago, H1 of 512 sampled points suggests its length. The Rips complex of a sample is a
+part of that of all points, so a cycle that bounds in the sample at some length bounds
+in the whole cloud as well. The last death in the sample is thus a bound for every
+class it shows. All these guesses only choose the prefix. The result is always that of
+the whole filtration.
+
+Larger or sparser graphs with more than 2 million edges and 128 per point have complete
+lists. They use the same rule to skip the links of later edges.
 
 If an edge has more than 16,384 earlier neighbours at both ends and no bit row
 settles its link, H1 falls back to Stage 4.
@@ -319,7 +376,8 @@ tied, also at the cutoff.
 
 | Stage | CPU (ripser) | flash-ph | Improvement |
 |-------|-------------|----------|-------------|
-| Edge enumeration | $O(n^2 d)$ | $O(n^2 d)$ total work | $B \times B$ tiles with bounded workspace |
+| Edge enumeration | $O(n^2 d)$ | $O(n^2 d / B^2)$ for boxes, $O(B^2 d)$ per remaining tile | Far tiles are skipped, each distance is computed once |
+| Neighbour lists | — | one float32 sort of $E$ lengths, then one sort per list | No global sort of $2E$ entries |
 | H0 forest | $O(E \log E)$ serial | $O(\log n)$ edge-selection rounds plus contraction passes | Parallel component minima |
 | Links (H1) | implicit | one Triton program per edge, $O(\bar{d} \log \bar{d})$ or $O(n / 32)$ per step | No list of triangles |
 | Edge collapse (H1 + H2) | — | one Triton program per edge, about 64 blocks | GPU parallel |
@@ -345,7 +403,7 @@ Where:
 - giotto-ph reduces these columns on one CPU thread
 - GPU preprocessing overhead (kernel launches, data transfers) adds latency with little benefit
 
-H1 requests never list the triangles (Stage 3), so density matters much less. Enumerating and sorting the edges is then often the largest part.
+H1 requests never list the triangles (Stage 3), and on dense graphs they stop early, so density matters much less.
 
 **Crossover** for H1 + H2: at ~30% edge density, the GPU preprocessing advantage is fully consumed by the column reduction cost. Above this, CPU methods with optimized BLAS win.
 
@@ -382,15 +440,16 @@ For the Clifford torus $T^2 \subset \mathbb{R}^4$ with $n=500$:
 
 ### GPU Memory
 
-The explicit tile count and prefix buffers each hold at most $2^{20}+1$
-int32 entries, including the carry between slabs. Together these buffers
-use at most **8 MiB plus 8 bytes**. This bound excludes framework scratch
-space, inputs, outputs and downstream allocations.
+Each launch over tiles handles at most $2^{20}$ of them, which need 200 bytes each,
+**200 MiB** in all. Afterwards only tiles with a marked pair are kept. This bound
+excludes framework scratch space, inputs, outputs and downstream allocations.
 
-The edge list and CSR adjacency require $O(n+E)$ storage. Automatic H1
-diagrams add neighbour lists of the same size. On dense graphs of up to
-32,768 points they also hold a matrix of $n^2$ int32 edge ranks and up to
-1 GiB of adjacency bits. CPU simplex pairs store four int32 arrays of
+The edge list and CSR adjacency require $O(n+E)$ storage. The neighbour lists
+of automatic H1 diagrams take about 100 bytes per edge while they are built. On
+dense graphs of up to 32,768 points, a matrix of $n^2$ float32 lengths is used if it
+takes at most a quarter of the free memory, and then only the edges of the prefix
+count. The bit rows of Stage 3 need a matrix of $n^2$ int32 edge ranks and up to
+1 GiB. CPU simplex pairs store four int32 arrays of
 length $T$ and a cofacet table with $3T$ entries. Explicit CUDA reduction
 has additional costs for sparse supports, simplex keys and requested outputs.
 
@@ -528,7 +587,6 @@ The A100-80GB has peak FP32 throughput of 19.5 TFLOPS and memory bandwidth of 2.
 
 | Stage | Current bottleneck | Potential improvement |
 |-------|--------------------|----------------------|
-| Edge enum | Irregular output compaction | Warp-ballot compaction, two-pass (count then write) |
 | Boruvka | Scattered union-find updates | Path-halving, root compression in shared memory |
 | Triangle enum | Pointer chasing in CSR | Blocked CSR with shared-memory merge |
 | Apparent pairs | scatter_reduce atomics | Warp-level reduction, deterministic merge |
@@ -545,21 +603,46 @@ the threshold helpers use direct coordinate differences to avoid losing
 small distances through cancellation at large offsets. Coordinates that
 round to the same float32 value during conversion remain indistinguishable.
 
-- Squared differences are summed in float64. The length is compared with the
-  cutoff in float64, then rounded once to float32. That value orders the edges,
-  goes to every reducer and is the reported endpoint.
+- Squared differences are summed in float64. Products and sums are rounded
+  separately and follow the order of the coordinates, on the CPU and on CUDA. The
+  length is compared with the cutoff in float64, then rounded once to float32. That
+  value orders the edges, goes to every reducer and is the reported endpoint.
 - Rounding is monotone, so the diagram is that of the float64 lengths with
   rounded endpoints. Bars whose endpoints then agree have zero length.
 - Equal lengths stay equal if their squared sums are exact in float64, for
   example for integer coordinates below $2^{24}$ in moderate dimension. Other
   sums carry a relative error of about $d \cdot 2^{-53}$, which can matter for
   exact ties and at the cutoff.
-- A stable sort resolves equal lengths using the packed edge key.
+- Edges of equal length are ordered by their colex index.
+
+**Lengths from float32 arithmetic.** On many GPUs float64 is 32 to 64 times slower
+than float32. That does not matter for the few pairs of a sparse graph. The matrix of
+all lengths uses float32 pairs instead and proves each result.
+
+With $u = 2^{-24}$ and the exact sum $S$ of the squares $W$:
+
+1. A difference $a - b = s + e$ is exact as two numbers. $p = \mathrm{fl}(s^2)$ and
+   $q = \mathrm{fl}(2se + \mathrm{fl}(s^2 - p))$, each with a fused operation, give
+   $|p + q - W| \le 6u^2 W$ up to underflow.
+2. Four such squares are added to a new pair. Each step keeps the error of the
+   leading sum exactly. The result is then added to the total, and the two parts are
+   normalized. The error is at most $(81 + 5 \lceil d/4 \rceil)\, u^2 S$.
+3. One Newton step on the rounded root gives $r + \delta$. Together with the error of
+   the float64 reference, at most $(d + 6)\, 2^{-53} \sqrt S$, the reference lies
+   within $\tau r$ of it for
+   $\tau = (129 + 5 \lceil d/4 \rceil + d/16)\, u^2$. This bound holds for
+   $d \le 10{,}000$ and includes the rounding of $\tau r$ and $\delta \pm \tau r$.
+4. Rounding is monotone. If $r + (\delta - \tau r)$ and $r + (\delta + \tau r)$ round
+   to the same float32 number, so does the reference.
+
+Pairs that fail this test, lie at the cutoff, or have a sum outside
+$[2^{-60}, 2^{120}]$ are computed in float64. That is fewer than one in a thousand for
+random points in 4,096 dimensions. The proof needs every rounding as written, so these
+kernels are compiled without automatic fused operations.
 
 ### Simplex ordering and matrix export
 
-The native queries order edges by length and the low 32 bits
-of colex, using a stable sort. Higher simplices of the same dimension
+The native queries order edges by length, then colex. Higher simplices of the same dimension
 are ordered by maximum edge rank, then colex. For each last edge uv,
 earlier common neighbours w in increasing order generate all triangles
 uvw. For x < w adjacent to u, v and w via earlier edges, the tetrahedron

@@ -270,7 +270,7 @@ def _key(c: _Cloud, i: Tensor, j: Tensor) -> Tensor:
 
 
 def _boundary(c: _Cloud, sides: Tensor, critical: Tensor) -> Tensor:
-    """Boundary over critical edges as sorted keys ``triangle * E + edge``.
+    """Boundary over critical edges as sorted keys ``triangle << 32 | edge``.
 
     Like ``cech._critical_boundary``, with inner points found on demand.
     """
@@ -282,7 +282,7 @@ def _boundary(c: _Cloud, sides: Tensor, critical: Tensor) -> Tensor:
     while len(key):
         at = torch.searchsorted(known, key).clamp_max(max(E - 1, 0))
         hit = known[at] == key
-        done.append(triangle[hit] * E + rank[at[hit]])
+        done.append(triangle[hit] << 32 | rank[at[hit]])
         triangle, key = triangle[~hit], key[~hit]
         edge, back = key.unique(return_inverse=True)
         i, j = (edge // c.n).int(), (edge % c.n).int()

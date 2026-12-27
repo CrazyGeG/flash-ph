@@ -28,17 +28,15 @@ def _rank_to(NBR, RANK, lo, hi, x, valid, steps):
 
 
 @triton.jit
-def closes_triangle(
-    A, B, START, SIZE, NEAR, PTR, NBR, RANK, OUT, BEGIN, END, steps,
-    BLOCK: tl.constexpr,
-):
+def closes_triangle(EDGES, EDGE, NEAR, PTR, NBR, RANK, OUT, count, steps, BLOCK: tl.constexpr):
     """Whether the link of each edge has a vertex. Tries close neighbours of a first."""
     index = tl.program_id(0) * BLOCK + tl.arange(0, BLOCK)
-    valid = index < END - BEGIN
-    e = BEGIN + index
-    b = tl.load(B + e, valid, 0)
-    at = tl.load(START + e, valid, 0)
-    stop = at + tl.load(SIZE + e, valid, 0)
+    valid = index < count
+    e = tl.load(EDGES + index, valid, 0)
+    row = EDGE + 4 * e.to(tl.int64)
+    b = tl.load(row + 1, valid, 0)
+    at = tl.load(row + 2, valid, 0)
+    stop = at + tl.load(row + 3, valid, 0)
     lo = tl.load(PTR + b, valid, 0)
     hi = tl.load(PTR + b + 1, valid, 0)
     found = tl.full((BLOCK,), False, tl.int1)
@@ -53,7 +51,7 @@ def closes_triangle(
 
 @triton.jit
 def link_components(
-    EDGES, A, B, START, SIZE, NEAR, NEAR_RANK, PTR, NBR, RANK,
+    EDGES, EDGE, NEAR, NEAR_RANK, PTR, NBR, RANK,
     FACES, COUNT, OUT, CAPACITY, steps, WIDTH: tl.constexpr,
 ):
     """Search the link of one edge per program, with one lane per earlier neighbour of a.
@@ -63,11 +61,11 @@ def link_components(
     (edge, edge to a, edge to b) of one of its vertices to OUT.
     """
     e = tl.load(EDGES + tl.program_id(0))
-    a = tl.load(A + e)
-    b = tl.load(B + e)
+    row = EDGE + 4 * e.to(tl.int64)
+    b = tl.load(row + 1)
     lane = tl.arange(0, WIDTH)
-    valid = lane < tl.load(SIZE + e)
-    at = tl.load(START + e) + lane
+    valid = lane < tl.load(row + 3)
+    at = tl.load(row + 2) + lane
     x = tl.load(NEAR + at, valid, -1)
     to_a = tl.load(NEAR_RANK + at, valid, 2147483647)
     to_b = _rank_to(NBR, RANK, tl.load(PTR + b), tl.load(PTR + b + 1), x, valid, steps)
@@ -134,7 +132,7 @@ def _row(GRAPH, RANKS, y, N, W, lane, on, e, EXACT: tl.constexpr):
 
 @triton.jit
 def connected_links(
-    EDGES, A, B, GRAPH, BITS, RANKS, FACES, N, W, BACK,
+    EDGES, EDGE, GRAPH, BITS, RANKS, FACES, N, W, BACK,
     WORDS: tl.constexpr, TRIES: tl.constexpr, EXACT: tl.constexpr,
 ):
     """Prove that the link of an edge is connected, one edge per program.
@@ -150,8 +148,8 @@ def connected_links(
     """
     index = tl.program_id(0)
     e = tl.load(EDGES + index)
-    a = tl.load(A + e)
-    b = tl.load(B + e)
+    a = tl.load(EDGE + 4 * e.to(tl.int64))
+    b = tl.load(EDGE + 4 * e.to(tl.int64) + 1)
     lane = tl.arange(0, WORDS)
     on = lane < W
     size = N * W
@@ -199,3 +197,58 @@ def connected_links(
             ok = ~left
     tl.store(FACES + 2 * e, tl.where(ok, tl.load(RANKS + a * N + y), -2))
     tl.store(FACES + 2 * e + 1, tl.where(ok, tl.load(RANKS + b * N + y), -2))
+
+
+@triton.jit
+def open_candidates(
+    M, OUT, COUNT, GAVE_UP, CAPACITY, N, least, WIDTH: tl.constexpr, TRIES: tl.constexpr,
+):
+    """Find pairs ab of length at least ``least`` that may have an empty link.
+
+    Edges of equal length keep the order of the tiles. Among those at one point,
+    this is the order of their other ends.
+
+    One program per point a. It takes the nearest point b that is left, the first
+    one of several, and drops every c for which edge bc comes before ac. Edge ab
+    does so as well, which puts b into the link of ac. All pairs with an empty link
+    are taken at both ends, and written for a < b. GAVE_UP is set if some point
+    needs more than TRIES steps.
+    """
+    a = tl.program_id(0)
+    lane = tl.arange(0, WIDTH)
+    on = lane < N
+    row = tl.load(M + a * N + lane, on, float("inf"))
+    left = (row >= least) & (row < float("inf"))
+    tries = 0
+    live = tl.sum(left.to(tl.int32), 0) > 0
+    while live:
+        nearest = tl.min(tl.where(left, row, float("inf")), 0)
+        b = tl.min(tl.where(left & (row == nearest), lane, WIDTH), 0)
+        if b > a:
+            slot = tl.atomic_add(COUNT, 1, sem="relaxed")
+            if slot < CAPACITY:
+                tl.store(OUT + 2 * slot, a)
+                tl.store(OUT + 2 * slot + 1, b)
+        other = tl.load(M + b * N + lane, on, float("inf"))
+        left = left & (lane != b) & ~((other < row) | ((other == row) & (b < a)))
+        tries = tries + 1
+        more = tl.sum(left.to(tl.int32), 0) > 0
+        live = more & (tries < TRIES)
+    if tl.sum(left.to(tl.int32), 0) > 0:
+        tl.store(GAVE_UP, 1)
+
+
+@triton.jit
+def has_link(M, PAIRS, OUT, N, WIDTH: tl.constexpr):
+    """Whether the link of each pair ab has a point x: edges ax and bx come before ab."""
+    pair = tl.program_id(0)
+    a = tl.load(PAIRS + 2 * pair)
+    b = tl.load(PAIRS + 2 * pair + 1)
+    lane = tl.arange(0, WIDTH)
+    on = lane < N
+    length = tl.load(M + a * N + b)
+    to_a = tl.load(M + a * N + lane, on, float("inf"))
+    to_b = tl.load(M + b * N + lane, on, float("inf"))
+    inside = (to_a < length) | ((to_a == length) & (lane < b))
+    inside = inside & ((to_b < length) | ((to_b == length) & (lane < a)))
+    tl.store(OUT + pair, tl.sum(inside.to(tl.int32), 0))

@@ -1,86 +1,295 @@
-"""Check slab sizes and output order with CUDA or TRITON_INTERPRET=1."""
+"""Edges from tiles against all pairs, with CUDA or TRITON_INTERPRET=1."""
+import math
 import os
 
+import numpy as np
 import pytest
 import torch
 
 pytest.importorskip("triton")
 
-from flash_ph.kernels import edge_kernel as edges
+from flash_ph import edges
+from flash_ph.rips import _cpu_edge_enumerate
+
+INF = math.inf
+INTERPRET = os.environ.get("TRITON_INTERPRET") == "1"
 
 
 @pytest.fixture
 def device():
-    if os.environ.get("TRITON_INTERPRET") == "1":
+    if INTERPRET:
         return torch.device("cpu")
     if torch.cuda.is_available():
         return torch.device("cuda", torch.cuda.current_device())
     pytest.skip("requires CUDA or TRITON_INTERPRET=1")
 
 
-@pytest.mark.parametrize("capacity", [1, 3, 11, 29, 121])
-def test_tile_order_and_bounds(capacity):
-    blocks = 11
-    actual = []
-    for row, col, (width, height) in edges._tile_slabs(blocks, capacity):
-        assert 0 < width * height <= capacity
-        actual.extend((i, j) for i in range(row, row + height)
-                      for j in range(col, col + width) if i <= j)
-    assert actual == [(i, j) for i in range(blocks) for j in range(i, blocks)]
+cuda = pytest.mark.skipif(INTERPRET or not torch.cuda.is_available(), reason="CUDA required")
 
 
-@pytest.mark.parametrize("capacity,cutoff", [
-    (2, 5.0),               # split a row, exclude exact ties
-    (10, float("inf")),     # multiple rows per slab, all edges
-    (10, 1.0),              # duplicates and empty tiles
-    (25, 5.0),              # a single slab, reuse counts
-    (2, 0.0),               # no output
-])
-def test_slab_edges(device, monkeypatch, capacity, cutoff):
-    monkeypatch.setattr(edges, "_MAX_TILES", capacity)
-    n, block = 133, 32
+def _reference(points, cutoff):
+    """All edges (i, j, length), by i and then j."""
+    return _cpu_edge_enumerate(points.cpu(), len(points), cutoff)
+
+
+def _check(points, cutoff, device, **kwargs):
+    found = edges.edge_list(points.to(device), cutoff, **kwargs)
+    assert all(v.device == device for v in found)
+    i, j, length = (v.cpu() for v in found)
+    order = (i.long() * len(points) + j).argsort()
+    for actual, expected in zip((i, j, length), _reference(points, cutoff)):
+        assert torch.equal(actual[order], expected)
+
+
+def _line(n=133):
     points = torch.arange(n, dtype=torch.float32)[:, None]
     points[-1] = points[1]
-    # Independent enumeration ordered by tile, then row within each tile.
-    i, j = torch.triu_indices(n, n, offset=1)
-    dist = (points[i] - points[j]).abs()[:, 0]
-    take = dist < cutoff
-    i, j, dist = i[take], j[take], dist[take]
-    order = ((i // block) * n + j // block).argsort(stable=True)
-    expected = i[order].int(), j[order].int(), dist[order]
-
-    actual = edges.direct_edge_enumerate(
-        points.to(device), n, cutoff, block, max_edges=len(i),
-    )
-    for got, want in zip(actual, expected):
-        assert got.device == device
-        torch.testing.assert_close(got.cpu(), want, rtol=0, atol=0)
+    return points
 
 
-def test_slab_budget_precedes_emission(device, monkeypatch):
-    monkeypatch.setattr(edges, "_MAX_TILES", 2)
-    monkeypatch.setattr(edges, "_direct_edge_emit_kernel", None)
+@pytest.mark.parametrize("all_tiles, max_tiles", [
+    (edges.ALL_TILES, edges._MAX_TILES),
+    (1, edges._MAX_TILES),  # boxes
+    (1, 1),                 # boxes, with a launch for every few tiles
+])
+@pytest.mark.parametrize("cutoff", [5.0, 1.0, 0.0, 4.999999999, INF])
+def test_line(device, monkeypatch, all_tiles, max_tiles, cutoff):
+    # Many pairs have the length of the cutoff. Two points coincide.
+    monkeypatch.setattr(edges, "ALL_TILES", all_tiles)
+    monkeypatch.setattr(edges, "_MAX_TILES", max_tiles)
+    _check(_line(), cutoff, device)
+
+
+@cuda
+@pytest.mark.parametrize("boxes", [False, True])
+@pytest.mark.parametrize("d", [1, 2, 3, 4, 5, 9, 40])
+@pytest.mark.parametrize("kind", ["cube", "offset", "scales", "grid", "tiny", "huge", "axis"])
+def test_random_clouds(device, monkeypatch, boxes, d, kind):
+    rng = np.random.default_rng(d)
+    x = rng.random((400, d))
+    if kind == "offset":  # float32 keeps only a few bits of the differences
+        x += 10.0 ** rng.integers(3, 7)
+    elif kind == "scales":
+        x *= 10.0 ** rng.integers(-12, 12, (400, 1))
+    elif kind == "grid":
+        x = np.floor(5 * x)
+    elif kind == "tiny":
+        x *= 2.0 ** -135
+    elif kind == "huge":
+        x *= 1e37
+    elif kind == "axis":  # one axis without extent, one that hides the others
+        x[:, 0] = 1
+        x[:, -1] *= 1e20
+    points = torch.from_numpy(x.astype(np.float32))
+    lengths = _reference(points, INF)[2].sort().values
+    if boxes:
+        monkeypatch.setattr(edges, "ALL_TILES", 1)
+    for share in (.001, .03, .4):
+        _check(points, float(lengths[int(share * len(lengths))]), device)
+
+
+@cuda
+@pytest.mark.parametrize("boxes", [False, True])
+@pytest.mark.parametrize("cutoff", [2.0 ** -140, 2.0 ** -149, 1e-30, 1e38, 3e38])
+def test_cutoffs_far_from_the_coordinates(device, monkeypatch, boxes, cutoff):
+    """Neither squares nor scaled coordinates may leave the range that decides."""
+    if boxes:
+        monkeypatch.setattr(edges, "ALL_TILES", 1)
+    small = torch.arange(40.) * 2.0 ** -149
+    x = torch.cat((small, 1e-30 * torch.arange(40.), torch.arange(40.), 1e36 * torch.arange(40.)))
+    x = torch.stack((x, x.roll(7)), 1)
+    x[100:] = x[60:120].clone()
+    _check(x, cutoff, device)
+    _, marked, unclear = edges.near_tiles(x.to(device), cutoff)
+    assert unclear <= marked
+    assert cutoff > 1 or marked < 160 * 159 // 4
+
+
+@cuda
+def test_boxes_rule_out_distant_tiles(monkeypatch):
+    monkeypatch.setattr(edges, "ALL_TILES", 1)
+    x = torch.rand(20_000, 2, generator=torch.Generator().manual_seed(0)).cuda()
+    launched = []
+    kernel = edges.kernels.tile_bits
+
+    class Spy:
+        def __getitem__(self, grid):
+            launched.append(grid[0])
+            return kernel[grid]
+
+    monkeypatch.setattr(edges.kernels, "tile_bits", Spy())
+    i, _, _ = edges.edge_list(x, .01)
+    # The first launch compares blocks, the second one points.
+    assert len(launched) == 2 and launched[1] < 625 * 626 // 2 // 20
+    assert len(i) == len(_reference(x, .01)[0])
+
+
+@pytest.mark.parametrize("d", [1, 2, 7])
+def test_spatial_order(device, d):
+    x = torch.rand(300, d, generator=torch.Generator().manual_seed(d)).to(device)
+    x[:50] = x[50]
+    for points in (x, torch.zeros_like(x), x * 1e-40, (x - .5) * 3e38 * 2):
+        order = edges.spatial_order(points)
+        assert order.sort().values.tolist() == list(range(300))
+        assert torch.equal(order, edges.spatial_order(points.clone()))
+
+
+def test_budget_precedes_emission(device, monkeypatch):
     points = torch.zeros(67, 2, device=device)
+    pairs = 67 * 66 // 2
+    assert len(edges.edge_list(points, 1., max_edges=pairs)[0]) == pairs
+    monkeypatch.setattr(edges, "tile_pairs", None)
     with pytest.raises(MemoryError, match="max_simplices"):
-        edges.direct_edge_enumerate(points, 67, 1., max_edges=67 * 66 // 2 - 1)
+        edges.edge_list(points, 1., max_edges=pairs - 1)
+
+
+def test_budget_ignores_pairs_at_the_cutoff(device):
+    # Float32 cannot tell whether a pair at the cutoff is an edge.
+    line = _line().to(device)
+    shorter = len(_reference(line, 5.0)[0])
+    assert len(edges.edge_list(line, 5.0, max_edges=shorter)[0]) == shorter
+    with pytest.raises(MemoryError, match="max_simplices"):
+        edges.edge_list(line, 5.0, max_edges=shorter - 1)
 
 
 def test_total_count_uses_int64(monkeypatch):
-    # A complete graph with just over 2**31 edges. Simulate its per-tile
-    # counts so the overflow check runs on CPU without computing distances.
-    class CompleteGraph:
-        def __getitem__(self, grid):
-            width, height = grid
-
-            def count(pts, counts, cutoff, below, above, n, sn, sd, row, col, B, D):
-                assert row == col
-                tiles = counts[:width * height].view(height, width)
-                tiles.fill_(B * B).triu_(1)
-                tiles.diagonal().fill_(B * (B - 1) // 2)
-
-            return count
-
-    monkeypatch.setattr(edges, "_direct_edge_count_kernel", CompleteGraph())
-    n = 2049 * 32
+    # Simulate the count of a complete graph with just over 2**30 edges.
+    size = torch.full((2 ** 20 + 1,), 1024, dtype=torch.int32)
+    tiles = edges.Tiles(size, size, size, size, size)
+    monkeypatch.setattr(edges, "_mark", lambda launch, i, j: tiles)
     with pytest.raises(OverflowError, match="adjacency offsets"):
-        edges.direct_edge_enumerate(torch.zeros(n, 1), n, 1.)
+        edges.edge_list(torch.zeros(2, 1), 1.)
+    tiles = edges.Tiles(*[torch.cat((size, size))] * 5)
+    with pytest.raises(OverflowError, match="edge offsets"):
+        edges.tile_pairs(tiles)
+
+
+@cuda
+def test_sparse_graphs_need_little_memory():
+    x = 9. * torch.arange(400_000, dtype=torch.float32, device="cuda")[:, None]
+    x[-1] = x[0] + 1
+    torch.cuda.reset_peak_memory_stats()
+    before = torch.cuda.memory_allocated()
+    assert [v.tolist() for v in edges.edge_list(x, 2.)] == [[0], [399_999], [1.]]
+    assert torch.cuda.max_memory_allocated() - before < 200e6
+
+
+@cuda
+def test_tiny_cutoffs_on_many_points():
+    x = torch.arange(65_537, dtype=torch.float32, device="cuda")[:, None]
+    assert len(edges.edge_list(x, 1e-40, max_edges=0)[0]) == 0
+    x[1] = 0
+    assert [v.tolist() for v in edges.edge_list(x, 1e-40, max_edges=1)] == [[0], [1], [0.]]
+
+
+@cuda
+def test_matrix_limits():
+    for shape in ((edges.MATRIX_POINTS + 1, 1), (2, edges._MATRIX_AXES + 1)):
+        x = torch.zeros(shape, device="cuda")
+        assert not edges.fits_matrix(x)
+        with pytest.raises(ValueError, match="no matrix"):
+            edges.length_matrix(x, 1.)
+
+
+@cuda
+def test_lengths_of_strided_lists():
+    x = torch.rand(50, 6, device="cuda")
+    pairs = torch.randint(50, (40, 2), device="cuda", dtype=torch.int32)
+    expected = (x[pairs[:, 0]].double() - x[pairs[:, 1]]).square().sum(1).sqrt().float()
+    assert torch.equal(edges.pair_lengths(x, *pairs.unbind(1), INF), expected)
+    wide = torch.rand(50, 12, device="cuda")
+    wide[:, ::2] = x
+    assert torch.equal(edges.pair_lengths(wide[:, ::2], *pairs.unbind(1), INF), expected)
+
+
+@cuda
+def test_too_many_edges_are_an_error_before_all_tiles_are_marked(monkeypatch):
+    marks = []
+    mark = edges._mark
+    monkeypatch.setattr(edges, "_mark", lambda *a: marks.append(1) or mark(*a))
+    x = torch.rand(200_000, 2, device="cuda")
+    with pytest.raises(OverflowError, match="adjacency offsets"):
+        edges.edge_list(x, INF)
+    # Blocks first, then two of about twenty parts.
+    assert len(marks) <= 3
+
+
+def _midpoints(d):
+    """Points whose distances lie next to, or on, float32 rounding midpoints."""
+    steps = torch.arange(150, dtype=torch.float64)
+    x = torch.zeros(300, d, dtype=torch.float64)
+    x[:150, 0] = 1 + steps * 2.0 ** -23
+    x[150:, 0] = -2.0 ** -24 * (1 + (steps - 75) * 2.0 ** -21)
+    if d > 1:
+        x[150:, 1:] = 2.0 ** -38 * (steps[:, None] % 5)
+    assert torch.equal(x, x.float().double())
+    return x.float()
+
+
+@cuda
+@pytest.mark.parametrize("d", [1, 2, 6, 100])
+@pytest.mark.parametrize("kind", ["midpoint", "cube", "scales", "grid", "tiny", "huge", "same"])
+def test_length_matrix_equals_float64_sums(d, kind):
+    rng = np.random.default_rng(d)
+    x = torch.from_numpy(rng.random((300, d)).astype(np.float32))
+    if kind == "midpoint":
+        x = _midpoints(d)
+    elif kind == "scales":
+        x *= torch.from_numpy(np.float32(10.0 ** rng.integers(-15, 15, (1, d))))
+    elif kind == "grid":
+        x = (4 * x).floor()
+    elif kind == "tiny":
+        x = x * 2.0 ** -100 * 2.0 ** -35
+    elif kind == "huge":
+        x = x * 1e37
+    elif kind == "same":
+        x[:200] = x[0]
+    lengths = _reference(x, INF)[2].sort().values
+    some = float(lengths[len(lengths) // 3])
+    following = float(np.nextafter(np.float32(some), np.float32(INF)))
+    for cutoff in (INF, some, following, some * (1 + 1e-12)):
+        expected = torch.full((300, 300), INF)
+        i, j, length = _reference(x, cutoff)
+        expected[i, j] = expected[j, i] = length
+        assert torch.equal(edges.length_matrix(x.cuda(), cutoff).cpu(), expected)
+
+
+@cuda
+@pytest.mark.parametrize("dtype", [torch.float16, torch.bfloat16, torch.float64])
+def test_default_dtype_does_not_matter(monkeypatch, dtype):
+    x = torch.tensor([[0.], [1.0001], [3.]]).cuda()
+    cutoff = 1.0002  # below 1.0001 in float16
+    expected = edges.length_matrix(x, cutoff)
+    assert expected.isfinite().sum() == 2
+    monkeypatch.setattr(edges, "ALL_TILES", 1)
+    before = torch.get_default_dtype()
+    try:
+        torch.set_default_dtype(dtype)
+        assert torch.equal(edges.length_matrix(x, cutoff), expected)
+        _check(x, cutoff, x.device)
+    finally:
+        torch.set_default_dtype(before)
+
+
+@cuda
+def test_dense_graphs_take_lengths_from_the_matrix(monkeypatch):
+    x = torch.rand(300, 9, generator=torch.Generator().manual_seed(1))
+    calls = []
+    matrix = edges.length_matrix
+    monkeypatch.setattr(edges, "length_matrix", lambda *a: calls.append(1) or matrix(*a))
+    monkeypatch.setattr(edges, "_MATRIX_WORK", 1)
+    device = torch.device("cuda", torch.cuda.current_device())
+    for cutoff in (INF, 1.2, float(_reference(x, INF)[2].sort().values[20_000])):
+        _check(x, cutoff, device)
+    assert len(calls) == 3
+
+
+@cuda
+def test_overflowing_lengths_are_an_error():
+    x = torch.tensor([[-3e38], [3e38], [2.9e38]], device="cuda")
+    for find in (edges.edge_list, edges.length_matrix):
+        for cutoff in (INF, 1e39):
+            with pytest.raises(OverflowError, match="float32"):
+                find(x, cutoff)
+    assert len(edges.edge_list(x, 1e38)[0]) == 1
+    assert edges.length_matrix(x, 1e38).isfinite().sum() == 2

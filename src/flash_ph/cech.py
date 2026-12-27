@@ -16,7 +16,7 @@ from contextlib import contextmanager
 import torch
 from torch import Tensor
 
-from flash_ph._h1_pairs import cancel_pairs, killing_triangles
+from flash_ph._h1_pairs import LOW, cancel_pairs, killing_triangles
 from flash_ph.boruvka import spanning_forest
 from flash_ph.persistence import _sort_diagram
 from flash_ph.rips import _as_points
@@ -125,19 +125,18 @@ def _critical_simplices(D: Tensor, cutoff: float):
 
 
 def _critical_boundary(i, j, inner, rank, sides):
-    """Boundary of critical triangles as sorted keys ``triangle * E + edge``.
+    """Boundary of critical triangles as sorted keys ``triangle << 32 | edge``.
 
     The gradient replaces an edge pq by pm and mq, where m is inside its ball.
     Both are shorter, so repeating this ends at critical edges only.
     """
-    E = i.numel()
     m = inner.clamp_min(0)
     first, second = rank[i, m].long(), rank[j, m].long()
-    triangle = torch.arange(sides.shape[1], device=i.device) * E
+    triangle = torch.arange(sides.shape[1], device=i.device) << 32
     active = (triangle + sides).flatten()
     done = [active[:0]]
     while active.numel():
-        edge = active % E
+        edge = active & LOW
         moves = inner[edge] >= 0
         done.append(active[~moves])
         base, edge = (active - edge)[moves], edge[moves]
@@ -146,8 +145,8 @@ def _critical_boundary(i, j, inner, rank, sides):
 
 
 def _check_capacity(edges: int, triangles: int = 0) -> None:
-    """Edge and triangle ranks are int32, their products int64."""
-    if max(edges, triangles) >= 1 << 31 or edges * triangles >= 1 << 63:
+    """Edge and triangle ranks are int32."""
+    if max(edges, triangles) >= 1 << 31:
         raise OverflowError(
             f"Čech complex too large: {edges} edges and {triangles} triangles remain")
 

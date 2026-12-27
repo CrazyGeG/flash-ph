@@ -1,8 +1,8 @@
-"""Vietoris-Rips filtration construction.
+"""Vietoris-Rips filtration in the order of the input points.
 
-Direct Triton 2D-grid edge enumeration → packed key sort → per-vertex CSR
-adjacency.  No spatial sorting or AABB block-sparse path — simplified for
-the flash-ph standalone package.
+Edges come from Triton tiles on CUDA (``edges.py``) or from row tiles on the CPU.
+They are sorted by length, then colex, and stored with a per-vertex adjacency.
+Automatic H0 and H1 diagrams on CUDA use the lists in ``rips_graph.py`` instead.
 """
 from __future__ import annotations
 
@@ -52,75 +52,64 @@ class RipsFiltration(NamedTuple):
     vert_adj_ptr: Tensor  # (n+1,) int32 — CSR row pointers
     vert_adj_idx: Tensor  # (2E,) int32 — neighbor vertex indices
     vert_adj_rank: Tensor # (2E,) int32 — edge_rank per adjacency entry
-    vert_adj_dist: Tensor # (2E,) float32 — length per adjacency entry
     n: int                # number of original points
 
 
-def _pack_sort_key(dist: Tensor, edge_i: Tensor, edge_j: Tensor) -> Tensor:
-    """Pack (length_bits << 32 | colex) as uint64 for one-time edge sorting.
-
-    Colex index for edge (i, j) with i < j: j*(j-1)//2 + i.
-
-    Colex is truncated to 32 bits (``& 0xFFFFFFFF``). Starting at 92,683
-    vertices this can change simplex identities among equal-length edges.
-    Intervals are invariant under valid refinements of tied values.
-    """
-    # Float bits: reinterpret float32 as uint32
-    dist_bits = dist.view(torch.int32).to(torch.int64) & 0xFFFFFFFF
-
-    # Colex index: j*(j-1)//2 + i (with i < j guaranteed)
-    j_long = edge_j.long()
-    i_long = edge_i.long()
-    colex = j_long * (j_long - 1) // 2 + i_long
-
-    # Pack: dist_bits in upper 32 bits, colex in lower 32 bits
-    key = (dist_bits << 32) | (colex & 0xFFFFFFFF)
-    return key
+def _filtration_order(dist: Tensor, edge_i: Tensor, edge_j: Tensor) -> Tensor:
+    """Permutation that sorts edges by length, then by colex index."""
+    dist, order = dist.sort(stable=True)
+    starts = torch.ones_like(dist, dtype=torch.bool)
+    torch.ne(dist[1:], dist[:-1], out=starts[1:])
+    # Only edges that share their length need the second key.
+    tied = ~starts
+    tied[:-1] |= ~starts[1:]
+    at = tied.nonzero()[:, 0]
+    if len(at):
+        run = starts.cumsum(0)[at]
+        edge = order[at]
+        j = edge_j[edge].long()
+        by = (j * (j - 1) // 2 + edge_i[edge]).argsort()
+        by = by[run[by].argsort(stable=True)]
+        order[at] = edge[by]
+    return order
 
 
-def _build_vertex_csr(
-    edge_i: Tensor,
-    edge_j: Tensor,
-    edge_rank: Tensor,
-    edge_dist: Tensor,
-    n: int,
-) -> tuple[Tensor, Tensor, Tensor, Tensor]:
-    """Build per-vertex CSR adjacency with (neighbor, edge_rank, length).
+def _build_vertex_csr(edge_i: Tensor, edge_j: Tensor, n: int) -> tuple[Tensor, Tensor, Tensor]:
+    """Per-vertex adjacency (row pointers, neighbors, edge ranks) of sorted edges.
 
-    Creates two directed half-edges per undirected edge.
     Within each row, entries are sorted by neighbor vertex index.
     """
-    device = edge_i.device
-    E = edge_i.shape[0]
+    ends = torch.stack((edge_i, edge_j), dim=1).flatten()
+    # Shorter keys take fewer passes. The offset keeps their order.
+    key = (ends - 32768).short() if n <= 1 << 16 else ends
+    # Entries 2e and 2e + 1 are the ends of edge e. Swapping the ends of a list
+    # sorted by vertex gives one sorted by neighbor.
+    order = key.argsort(stable=True) ^ 1
+    order = order[key[order].argsort(stable=True)]
+    ptr = torch.zeros(n + 1, dtype=torch.int32, device=ends.device)
+    ptr[1:] = ends.bincount(minlength=n).cumsum(0)
+    return ptr, ends[order ^ 1], (order >> 1).int()
 
-    if E == 0:
-        ptr = torch.zeros(n + 1, dtype=torch.int32, device=device)
-        empty_i32 = torch.empty(0, dtype=torch.int32, device=device)
-        empty_f32 = torch.empty(0, dtype=torch.float32, device=device)
-        return ptr, empty_i32, empty_i32, empty_f32
 
-    # Two directed half-edges: (i→j) and (j→i)
-    src = torch.cat([edge_i, edge_j])       # (2E,)
-    dst = torch.cat([edge_j, edge_i])       # (2E,)
-    rank = torch.cat([edge_rank, edge_rank]) # (2E,)
-    dist = torch.cat([edge_dist, edge_dist]) # (2E,)
+def sorted_edges(
+    points: Tensor, max_edge_length: float, *, max_edges: int | None = None,
+) -> tuple[Tensor, Tensor, Tensor]:
+    """Edges (i, j, length) with i < j in filtration order."""
+    if points.is_cuda:
+        from flash_ph.edges import edge_list
 
-    # Sort by (src, dst) for CSR with sorted neighbors
-    sort_key = src.long() * n + dst.long()
-    perm = sort_key.argsort(stable=True)
-    src = src[perm]
-    dst = dst[perm]
-    rank = rank[perm]
-    dist = dist[perm]
-
-    # Build CSR row pointers
-    # Count entries per vertex
-    counts = torch.zeros(n, dtype=torch.int32, device=device)
-    counts.scatter_add_(0, src.long(), torch.ones(2 * E, dtype=torch.int32, device=device))
-    ptr = torch.zeros(n + 1, dtype=torch.int32, device=device)
-    ptr[1:] = counts.cumsum(dim=0)
-
-    return ptr, dst.to(torch.int32), rank.to(torch.int32), dist
+        with torch.cuda.device(points.device):
+            i, j, dist = edge_list(points.float(), max_edge_length, max_edges)
+    else:
+        i, j, dist = _cpu_edge_enumerate(
+            points.float(), len(points), max_edge_length, max_edges=max_edges)
+        if 2 * len(i) > torch.iinfo(torch.int32).max:
+            raise OverflowError("Rips adjacency offsets exceed int32")
+        # Finite float32 points can be farther apart than float32 can express.
+        if max_edge_length > torch.finfo(torch.float32).max and dist.isinf().any():
+            raise OverflowError("Rips edge lengths exceed float32")
+    order = _filtration_order(dist, i, j)
+    return i[order], j[order], dist[order]
 
 
 def rips_filtration(
@@ -128,11 +117,11 @@ def rips_filtration(
     max_edge_length: float,
     *, max_edges: int | None = None,
 ) -> RipsFiltration:
-    """Construct a Vietoris-Rips filtration on GPU.
+    """Construct a Vietoris-Rips filtration on the device of the points.
 
-    Uses direct Triton 2D-grid edge enumeration kernel on CUDA,
-    falls back to row tiles on CPU. Lengths are computed and compared with
-    the cutoff in float64, then rounded to float32.
+    Lengths are computed and compared with the cutoff in float64, then rounded
+    to float32. The CPU and CUDA give the same result.
+
     Parameters
     ----------
     points : (n, d) Tensor
@@ -148,104 +137,9 @@ def rips_filtration(
         Named tuple with sorted edges and per-vertex CSR adjacency.
     """
     max_edge_length = _validate_cutoff(max_edge_length)
-    n, d = points.shape
-    device = points.device
-
-    # Edge cases
-    if n == 0:
-        empty_i32 = torch.empty(0, dtype=torch.int32, device=device)
-        empty_f32 = torch.empty(0, dtype=torch.float32, device=device)
-        ptr = torch.zeros(1, dtype=torch.int32, device=device)
-        return RipsFiltration(
-            edge_i=empty_i32, edge_j=empty_i32,
-            edge_dist=empty_f32,
-            vert_adj_ptr=ptr, vert_adj_idx=empty_i32,
-            vert_adj_rank=empty_i32, vert_adj_dist=empty_f32,
-            n=0,
-        )
-    if n == 1:
-        empty_i32 = torch.empty(0, dtype=torch.int32, device=device)
-        empty_f32 = torch.empty(0, dtype=torch.float32, device=device)
-        ptr = torch.zeros(2, dtype=torch.int32, device=device)
-        return RipsFiltration(
-            edge_i=empty_i32, edge_j=empty_i32,
-            edge_dist=empty_f32,
-            vert_adj_ptr=ptr, vert_adj_idx=empty_i32,
-            vert_adj_rank=empty_i32, vert_adj_dist=empty_f32,
-            n=1,
-        )
-
-    _BLOCK_SIZE = 32
-
-    if points.is_cuda:
-        # Direct Triton: no sort, no AABB, no perm mapping
-        from flash_ph.kernels.edge_kernel import direct_edge_enumerate
-
-        with torch.cuda.device(device):
-            lo_ij, hi_ij, dist = direct_edge_enumerate(
-                points.float().contiguous(), n, max_edge_length, _BLOCK_SIZE,
-                max_edges=max_edges,
-            )
-    else:
-        # CPU fallback on unsorted points
-        lo_ij, hi_ij, dist = _cpu_edge_enumerate(
-            points.float(), n, max_edge_length, max_edges=max_edges,
-        )
-
-    E = lo_ij.shape[0]
-    if 2 * E > torch.iinfo(torch.int32).max:
-        raise OverflowError("Rips adjacency offsets exceed int32")
-
-    if E == 0:
-        empty_i32 = torch.empty(0, dtype=torch.int32, device=device)
-        empty_f32 = torch.empty(0, dtype=torch.float32, device=device)
-        ptr = torch.zeros(n + 1, dtype=torch.int32, device=device)
-        return RipsFiltration(
-            edge_i=empty_i32, edge_j=empty_i32,
-            edge_dist=empty_f32,
-            vert_adj_ptr=ptr, vert_adj_idx=empty_i32,
-            vert_adj_rank=empty_i32, vert_adj_dist=empty_f32,
-            n=n,
-        )
-
-    orig_i = lo_ij
-    orig_j = hi_ij
-
-    # Finite float32 points can be farther apart than float32 can express.
-    if max_edge_length > torch.finfo(torch.float32).max and dist.isinf().any():
-        raise OverflowError("Rips edge lengths exceed float32")
-
-    # Pack key = (float_as_uint32(dist) << 32) | colex
-    sort_key = _pack_sort_key(dist, orig_i, orig_j)
-    sort_perm = sort_key.argsort(stable=True)
-
-    # Apply sort permutation
-    orig_i = orig_i[sort_perm]
-    orig_j = orig_j[sort_perm]
-    dist = dist[sort_perm]
-
-    # Verify i < j (debug only)
-    if __debug__ and E < 100_000:
-        assert (orig_i < orig_j).all(), "Edge canonicalization failed: found i >= j"
-
-    # edge_rank = position in sorted list
-    edge_rank = torch.arange(E, dtype=torch.int32, device=device)
-
-    # Build per-vertex CSR adjacency
-    adj_ptr, adj_idx, adj_rank, adj_dist = _build_vertex_csr(
-        orig_i, orig_j, edge_rank, dist, n,
-    )
-
-    return RipsFiltration(
-        edge_i=orig_i,
-        edge_j=orig_j,
-        edge_dist=dist,
-        vert_adj_ptr=adj_ptr,
-        vert_adj_idx=adj_idx,
-        vert_adj_rank=adj_rank,
-        vert_adj_dist=adj_dist,
-        n=n,
-    )
+    n = len(points)
+    i, j, dist = sorted_edges(points, max_edge_length, max_edges=max_edges)
+    return RipsFiltration(i, j, dist, *_build_vertex_csr(i, j, n), n)
 
 
 def _cpu_edge_enumerate(
@@ -265,7 +159,8 @@ def _cpu_edge_enumerate(
         squared = pts.new_zeros((stop - start, n), dtype=torch.float64)
         for coord in pts.double().unbind(dim=1):
             delta = coord[start:stop, None] - coord[None, :]
-            squared.addcmul_(delta, delta)
+            # Not addcmul_, which may round the product and the sum at once.
+            squared += delta.square_()
         # NumPy rounds square roots correctly. torch.sqrt may not on CPU.
         length = torch.from_numpy(np.sqrt(squared.numpy()))
         mask = (length < max_edge_length).triu_(diagonal=start + 1)

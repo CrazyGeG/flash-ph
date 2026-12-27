@@ -1,0 +1,271 @@
+"""Edges of a Rips filtration on CUDA.
+
+Boxes around blocks of 32 points rule out most tiles of 32 x 32 pairs. One
+float32 pass over the others marks every pair that may be an edge. Float64 sums
+over the marked pairs decide and give the lengths. For dense graphs of moderate
+size, ``length_matrix`` computes all lengths at once.
+"""
+from __future__ import annotations
+
+from functools import lru_cache
+import math
+from typing import NamedTuple
+
+import numpy as np
+import torch
+from torch import Tensor
+import triton
+
+from flash_ph.kernels import tiles as kernels
+
+# With at most this many tiles, all are tested. Otherwise points are sorted in
+# space, and boxes around the blocks rule out most tiles.
+ALL_TILES = 1 << 15
+# Tiles per launch. Each needs 200 bytes until the empty ones are dropped.
+_MAX_TILES = 1 << 20
+# Points in a matrix of all lengths, and axes its error bound is proved for.
+MATRIX_POINTS = 1 << 15
+_MATRIX_AXES = 10_000
+# Coordinate pairs from which a dense graph is worth a matrix for its lengths.
+_MATRIX_WORK = 1 << 28
+_INT32_MAX = torch.iinfo(torch.int32).max
+
+
+class Tiles(NamedTuple):
+    """Pairs (i, j) of blocks of 32 points, i <= j, in a fixed order.
+
+    Bit c of ``bits[t, r]`` stands for points 32 i[t] + r and 32 j[t] + c.
+    ``counts`` holds the marked pairs per column and per row, ``size`` per tile.
+    """
+    i: Tensor
+    j: Tensor
+    bits: Tensor
+    counts: Tensor
+    size: Tensor
+
+
+def uses_boxes(n: int) -> bool:
+    """Whether there are so many tiles that points should be in spatial order."""
+    blocks = triton.cdiv(n, 32)
+    return blocks * (blocks + 1) // 2 > ALL_TILES
+
+
+def _upper(blocks: int, device) -> tuple[Tensor, Tensor]:
+    return torch.triu_indices(blocks, blocks, device=device, dtype=torch.int32).unbind()
+
+
+def _mark(launch, i: Tensor, j: Tensor) -> Tiles:
+    """Run a kernel that marks pairs, and drop the tiles without any."""
+    count, new = len(i), i.new_empty
+    out = new((count, 32)), new((count, 64), dtype=torch.uint8), new(count)
+    launch((count,), i, j, *out)
+    keep = out[2].nonzero()[:, 0]
+    return Tiles(i[keep], j[keep], *(v[keep] for v in out))
+
+
+@lru_cache(maxsize=None)
+def _spread(axes: int, bits: int, device) -> Tensor:
+    """Each number below 2**bits with ``axes - 1`` zeros between its bits."""
+    value = np.arange(1 << bits, dtype=np.int64)
+    out = sum(((value >> b) & 1) << (b * axes) for b in range(bits))
+    return torch.from_numpy(out).to(device)
+
+
+def spatial_order(points: Tensor) -> Tensor:
+    """Permutation of the points along a Z-curve through their five widest axes."""
+    low, high = points.aminmax(dim=0)
+    width, axes = (high.double() - low).topk(min(5, points.shape[1]))
+    bits = min(16, 62 // len(axes))
+    scale = ((1 << bits) - 1) / width[0].clamp_min(1e-300)
+    cell = ((points[:, axes].double() - low[axes]) * scale).long()
+    part = _spread(len(axes), bits, points.device)[cell]
+    key = part[:, 0]
+    for k in range(1, len(axes)):
+        key = key | (part[:, k] << k)
+    return key.argsort(stable=True)
+
+
+def _screen(cutoff: float, d: int) -> tuple[float, float]:
+    """Float32 squares <= the first bound are edges, > the second are not.
+
+    The cutoff is infinite or near 1.
+    """
+    # Twice the bound (d + 2) * 2**-24 on the relative error of the sum.
+    margin = (d + 4) * 2.0 ** -23
+    if cutoff < math.inf and margin > 0.25:
+        return -1.0, math.inf
+    return cutoff * cutoff * (1 - min(margin, 0.5)), cutoff * cutoff * (1 + margin)
+
+
+def _screened(points: Tensor, cutoff: float) -> tuple[Tensor, float, float]:
+    """Coordinates with one row per axis, and the bounds for their squares.
+
+    A power of two scales the cutoff to about 1. In float32 this is exact, except
+    for tiny coordinates that cannot matter then. Coordinates that would overflow
+    are returned in float64.
+    """
+    largest = float(points.abs().max())
+    exponent = -math.frexp(cutoff if cutoff < math.inf else largest)[1]
+    x = points.T.contiguous()
+    if max(abs(exponent), exponent + math.frexp(largest)[1]) >= 120:
+        x = x.double()
+    return x * 2.0 ** exponent, *_screen(cutoff * 2.0 ** exponent, points.shape[1])
+
+
+def near_tiles(
+    points: Tensor, cutoff: float, max_edges: int | None = None,
+) -> tuple[Tiles, int, int]:
+    """Tiles that mark all edges, the marked pairs, and those that may be no edges."""
+    n, d = points.shape
+    device = points.device
+    x, below, above = _screened(points, cutoff)
+    unclear = torch.zeros(1, dtype=torch.int64, device=device)
+    blocks = triton.cdiv(n, 32)
+
+    def mark(low, high, count, i, j, below, boxes):
+        return _mark(lambda grid, i, j, *out: kernels.tile_bits[grid](
+            low, high, i, j, *out, unclear, count, d, below, above, BOXES=boxes), i, j)
+
+    if uses_boxes(n):
+        # A gap between boxes has the same relative error as a coordinate difference.
+        corners = torch.cat((x, x[:, -1:].expand(-1, 32 * blocks - n)), 1)
+        corners = corners.view(d, blocks, 32)
+        outer = mark(corners.amin(2), corners.amax(2), blocks,
+                     *_upper(triton.cdiv(blocks, 32), device), above, True)
+        tiles = map(tile_pairs, _slabs(outer))
+    else:
+        tiles = [_upper(blocks, device)]
+    parts, marked = [], 0
+    for i, j in tiles:
+        parts.append(mark(x, x, n, i, j, below, False))
+        marked += int(parts[-1].size.sum())
+        check_count(marked - int(unclear), max_edges)
+    return Tiles(*map(torch.cat, zip(*parts))), marked, int(unclear)
+
+
+def matrix_tiles(matrix: Tensor, limit: float) -> Tiles:
+    """Tiles that mark the entries of a symmetric matrix below ``limit``."""
+    n = len(matrix)
+    return _mark(lambda grid, *tiles: kernels.matrix_bits[grid](matrix, *tiles, n, limit),
+                 *_upper(triton.cdiv(n, 32), matrix.device))
+
+
+def _slabs(tiles: Tiles):
+    """Consecutive parts with about ``_MAX_TILES`` marked pairs."""
+    start = tiles.size.cumsum(0) - tiles.size
+    # Each tile adds at most 1024 pairs.
+    step = max(1, _MAX_TILES - 1024)
+    total = int(tiles.size.sum())
+    cuts = torch.searchsorted(start, torch.arange(0, total, step, device=start.device))
+    cuts = cuts.tolist() + [len(start)]
+    for begin, end in zip(cuts, cuts[1:]):
+        if begin < end:
+            yield Tiles(*(v[begin:end] for v in tiles))
+
+
+def tile_pairs(tiles: Tiles) -> tuple[Tensor, Tensor]:
+    """The marked pairs, tile by tile."""
+    stop = tiles.size.cumsum(0)
+    total = int(stop[-1]) if len(stop) else 0
+    if total > _INT32_MAX:
+        raise OverflowError("Rips edge offsets exceed int32")
+    i, j = tiles.i.new_empty(total), tiles.i.new_empty(total)
+    if total:
+        kernels.tile_pairs[(len(stop),)](
+            tiles.i, tiles.j, tiles.bits, (stop - tiles.size).int(), i, j)
+    return i, j
+
+
+def pair_lengths(points: Tensor, i: Tensor, j: Tensor, cutoff: float) -> Tensor:
+    """Float64 lengths, rounded once to float32, or -1 from the cutoff on."""
+    out = points.new_empty(len(i))
+    if len(i):
+        # Triton passes Python floats as float32, so the cutoff goes by pointer.
+        cutoff = torch.tensor([cutoff], dtype=torch.float64, device=points.device)
+        kernels.pair_lengths[(triton.cdiv(len(i), 128),)](
+            points.contiguous(), i.contiguous(), j.contiguous(), out, cutoff,
+            len(i), points.shape[1],
+            BLOCK=128, enable_fp_fusion=False)
+    return out
+
+
+def fits_matrix(points: Tensor) -> bool:
+    """Whether a matrix of all lengths takes at most a quarter of the free memory."""
+    n, d = points.shape
+    if n > MATRIX_POINTS or d > _MATRIX_AXES:
+        return False
+    device = points.device
+    cached = torch.cuda.memory_reserved(device) - torch.cuda.memory_allocated(device)
+    return 16 * n * n <= torch.cuda.mem_get_info(device)[0] + cached
+
+
+def length_matrix(points: Tensor, cutoff: float) -> Tensor:
+    """Symmetric matrix of the lengths below the cutoff, with infinity elsewhere."""
+    n, d = points.shape
+    if n > MATRIX_POINTS or d > _MATRIX_AXES:
+        raise ValueError(f"no matrix of lengths for {n} points with {d} coordinates")
+    x = points.T.contiguous()
+    i, j = _upper(triton.cdiv(n, 32), points.device)
+    out = points.new_empty((n, n))
+    # Error of the sum, the root and the reference, see ALGORITHM.md.
+    tolerance = (129 + 5 * triton.cdiv(d, 4) + d / 16) * 2.0 ** -48
+    # The nearest float32 number decides, except for lengths equal to it.
+    nearest = torch.tensor(cutoff, dtype=torch.float32).item()
+    capacity = 1 << 20
+    while True:
+        queue = i.new_empty(capacity)
+        count = i.new_zeros(1)
+        kernels.tile_lengths[(len(i),)](
+            x, i, j, out, queue, count, capacity, n, d, nearest, tolerance,
+            num_stages=1, enable_fp_fusion=False, enable_reflect_ftz=False)
+        found = int(count)
+        if found <= capacity:
+            break
+        capacity = found
+    i, j = queue[:found] // n, queue[:found] % n
+    length = pair_lengths(points, i, j, cutoff)
+    check_finite(length, cutoff)
+    length[length < 0] = math.inf
+    out[i, j] = length
+    out[j, i] = length
+    return out.fill_diagonal_(math.inf)
+
+
+def check_finite(length: Tensor, cutoff: float) -> None:
+    """Finite float32 points can be farther apart than float32 can express."""
+    if cutoff > torch.finfo(torch.float32).max and length.isinf().any():
+        raise OverflowError("Rips edge lengths exceed float32")
+
+
+def check_count(edges: int, max_edges: int | None = None) -> None:
+    if max_edges is not None and edges > max_edges:
+        raise MemoryError("Rips graph exceeds max_simplices")
+    if 2 * edges > _INT32_MAX:
+        raise OverflowError("Rips adjacency offsets exceed int32")
+
+
+def edge_list(
+    points: Tensor, cutoff: float, max_edges: int | None = None,
+) -> tuple[Tensor, Tensor, Tensor]:
+    """All pairs i < j with a length below the cutoff, in no particular order."""
+    n, d = points.shape
+    if n < 2 or cutoff == 0:
+        i = torch.empty(0, dtype=torch.int32, device=points.device)
+        return i, i, points.new_empty(0)
+    order = spatial_order(points) if uses_boxes(n) else None
+    x = points if order is None else points[order]
+    tiles, marked, unclear = near_tiles(x, cutoff, max_edges)
+    i, j = tile_pairs(tiles)
+    if marked * d >= _MATRIX_WORK and marked >= n * n // 8 and fits_matrix(points):
+        length = length_matrix(x, cutoff)[i, j]
+    else:
+        length = pair_lengths(x, i, j, cutoff)
+        check_finite(length, cutoff)
+    if unclear:
+        keep = (length >= 0) & (length < math.inf)
+        i, j, length = i[keep], j[keep], length[keep]
+        check_count(len(i), max_edges)
+    if order is not None:
+        i, j = order[i], order[j]
+        i, j = torch.minimum(i, j).int(), torch.maximum(i, j).int()
+    return i, j, length

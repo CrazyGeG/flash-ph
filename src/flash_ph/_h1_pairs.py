@@ -7,6 +7,8 @@ from numba import njit
 from torch import Tensor
 
 _ONE = np.uint64(1)
+# The lower half of a key ``triangle << 32 | edge``.
+LOW = (1 << 32) - 1
 # Columns with more than one row per this many words are stored as words.
 _LONG = 4
 # Multiplying a single bit by this number moves its position to the top six bits.
@@ -189,7 +191,7 @@ def killing_triangles(births: Tensor, boundary: Tensor, E: int, T: int) -> Tenso
     """Triangle that ends the class of each birth, or -1.
 
     ``births`` are ascending edge ranks below E. ``boundary`` has a key
-    ``triangle * E + edge`` for each edge of each of the T triangles, which are
+    ``triangle << 32 | edge`` for each edge of each of the T triangles, which are
     in filtration order. Edges other than births are paired in H0 and ignored.
 
     Classes are paired by cohomology: a column per birth, a row per triangle.
@@ -197,11 +199,10 @@ def killing_triangles(births: Tensor, boundary: Tensor, E: int, T: int) -> Tenso
     B, device = len(births), births.device
     column = torch.full((E,), -1, dtype=torch.long, device=device)
     column[births] = torch.arange(B, device=device)
-    index = column[boundary % E]
+    index = column[boundary & LOW]
     keep = index >= 0
-    # There are no entries without triangles.
-    T = max(T, 1)
-    entries = (index[keep] * T + (boundary // E)[keep]).sort().values
-    offsets = torch.searchsorted(entries, torch.arange(B + 1, device=device) * T)
-    pivots = reduce_columns(offsets.cpu().numpy(), (entries % T).int().cpu().numpy(), T)
+    entries = (index[keep] << 32 | boundary[keep] >> 32).sort().values
+    offsets = torch.searchsorted(entries, torch.arange(B + 1, device=device) << 32)
+    pivots = reduce_columns(
+        offsets.cpu().numpy(), (entries & LOW).int().cpu().numpy(), max(T, 1))
     return torch.from_numpy(pivots).to(device)

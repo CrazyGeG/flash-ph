@@ -371,6 +371,11 @@ others in the last graph without $pq$, the neighbours next to $p$ and $q$ are tr
 which see more on spheres. Many points then join the parent of the point before. If
 that one also sees all their other neighbours, one row of bits per point settles it. For 4,000
 points on a sphere without a cutoff this reduces the time from 13.6 to 0.23 s.
+For other points, two matrices bound the neighbours: the older one has only sure ones, and the
+newer one all that are possible. If edges of the older one lead from a sure neighbour to all
+possible ones, through sure ones only, the exact neighbours are connected as well, and no rank is
+read. That settles 99.9 % of the points left in the activity of grid cells (5,000 points
+near a torus in six dimensions), and takes 1.0 s for all diagrams in place of 4.4 s.
 
 **Flow of triangles.** $pq$ is paired with the triangle on the first root $a$, and every
 triangle $pqx$ of a vertex that is no root with the tetrahedron $pqxw$ on its parent $w$. In boundaries, $pqx$

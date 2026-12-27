@@ -362,6 +362,28 @@ def test_rows_of_bits(monkeypatch, kind, n, d, cutoff, held):
         assert torch.equal(a.cpu(), b)
 
 
+def test_output_is_sized_by_a_sample(monkeypatch):
+    """Noise around a torus leaves many points that the first one does not see."""
+    g = torch.Generator().manual_seed(0)
+    angle = 2 * math.pi * torch.rand(1500, 2, generator=g)
+    points = torch.cat((angle.cos(), angle.sin()), 1) + .15 * torch.randn(1500, 4, generator=g)
+    expected = rips_persistence(points.cuda(), math.inf, 2)
+    sizes, real = [], rips_h2.emit
+
+    def emit(launch, columns, device, capacity):
+        out = real(launch, columns, device, capacity)
+        sizes.append((len(out), capacity))
+        return out
+
+    monkeypatch.setattr(rips_h2, "emit", emit)
+    monkeypatch.setattr(rips_h2, "_BIT_WORK", 0)
+    for a, b in zip(rips_persistence(points.cuda(), math.inf, 2), expected):
+        assert torch.equal(a, b)
+    assert all(size <= capacity for size, capacity in sizes)
+    # Neither more than needed, if there is much.
+    assert all(capacity <= 1.3 * size for size, capacity in sizes if size > 1 << 18)
+
+
 def test_width_limit(monkeypatch):
     """The same dense graph with rows of bits, lists and insufficient list width."""
     points = cloud("sphere", 145, 3, 6)

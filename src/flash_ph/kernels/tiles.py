@@ -64,6 +64,29 @@ def _store_bits(pair, BITS, COUNTS, SIZE, t):
 
 
 @triton.jit
+def _reference_lengths(X, Y, i, j, m, n, d):
+    """Lengths in coordinate order, as in pair_lengths. Disable FP fusion."""
+    total = tl.zeros([32, 32], tl.float64)
+    for k in range(d):
+        a = tl.load(X + i.to(tl.int64) * d + k, i < m, 0.0).to(tl.float64)
+        b = tl.load(Y + j.to(tl.int64) * d + k, j < n, 0.0).to(tl.float64)
+        delta = a[:, None] - b[None, :]
+        total += delta * delta
+    return tl.sqrt(total)
+
+
+@triton.jit
+def tile_distances(X, Y, OUT, m, n, d):
+    """Write reference distances between two blocks of points."""
+    lane = tl.arange(0, 32)
+    i = tl.program_id(0) * 32 + lane
+    j = tl.program_id(1) * 32 + lane
+    length = _reference_lengths(X, Y, i, j, m, n, d)
+    at = i[:, None].to(tl.int64) * n + j[None, :]
+    tl.store(OUT + at, length, (i[:, None] < m) & (j[None, :] < n))
+
+
+@triton.jit
 def exact_bits(X, TI, TJ, BITS, COUNTS, SIZE, CUTOFF, n, d):
     """Mark the pairs of each tile whose reference length is below the cutoff.
 
@@ -73,14 +96,9 @@ def exact_bits(X, TI, TJ, BITS, COUNTS, SIZE, CUTOFF, n, d):
     lane = tl.arange(0, 32)
     i = tl.load(TI + t) * 32 + lane
     j = tl.load(TJ + t) * 32 + lane
-    total = tl.zeros([32, 32], tl.float64)
-    for k in range(d):
-        a = tl.load(X + i.to(tl.int64) * d + k, i < n, 0.0).to(tl.float64)
-        b = tl.load(X + j.to(tl.int64) * d + k, j < n, 0.0).to(tl.float64)
-        delta = a[:, None] - b[None, :]
-        total += delta * delta
+    length = _reference_lengths(X, X, i, j, n, n, d)
     pair = (i[:, None] < j[None, :]) & (j[None, :] < n)
-    _store_bits(pair & (tl.sqrt(total) < tl.load(CUTOFF)), BITS, COUNTS, SIZE, t)
+    _store_bits(pair & (length < tl.load(CUTOFF)), BITS, COUNTS, SIZE, t)
 
 
 @triton.jit

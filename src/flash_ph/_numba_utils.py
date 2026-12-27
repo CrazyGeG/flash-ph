@@ -14,6 +14,21 @@ MAX_POOL_ENTRIES = 100_000_000  # Cap pool at 100M entries (~1.2GB)
 
 
 @njit(cache=True)
+def _distance_tile(x, y, out):
+    """Fill a float64 tile from two arrays with one row per coordinate."""
+    # Vectorize over points, keeping the same coordinate order as _distance_batch.
+    for i in range(x.shape[1]):
+        out[i, :] = 0.0
+        for k in range(x.shape[0]):
+            value = x[k, i]
+            for j in range(y.shape[1]):
+                delta = value - y[k, j]
+                out[i, j] += delta * delta
+        for j in range(y.shape[1]):
+            out[i, j] = np.sqrt(out[i, j])
+
+
+@njit(cache=True)
 def _distance_batch(x, axis, cutoff, i, j, source, target, length):
     """Fill one batch and return its size and the first unvisited pair.
 

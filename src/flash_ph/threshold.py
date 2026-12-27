@@ -14,6 +14,7 @@ from __future__ import annotations
 
 import math
 
+import numpy as np
 import torch
 from torch import Tensor
 
@@ -78,7 +79,6 @@ def auto_threshold(
 
     percentile = max(0.0, min(100.0, percentile))
 
-    # Tiled cdist to avoid O(n^2) memory
     knn_dists = _tiled_knn(pts, k)
 
     # Return percentile of k-th NN distances
@@ -129,17 +129,42 @@ def enclosing_radius(
 # ---------------------------------------------------------------------------
 
 def _tile_distances(x: Tensor, y: Tensor) -> Tensor:
+    if x.is_cuda:
+        # CUDA cdist reduces coordinates in a tree. Even a one-ulp difference
+        # can change which edges pass the strict filtration cutoff.
+        from flash_ph.edges import tile_distances
+
+        with torch.cuda.device(x.device):
+            return tile_distances(x, y)
+
+    if x.device.type == "cpu":
+        # Some CPU builds of cdist contract a multiply and add, changing
+        # the last bit even when coordinates are visited in order.
+        a = np.ascontiguousarray(x.numpy(force=True).T, dtype=np.float64)
+        b = np.ascontiguousarray(y.numpy(force=True).T, dtype=np.float64)
+        out = np.empty((len(x), len(y)), dtype=np.float64)
+        if out.size < 256 * 256:
+            # Avoid a JIT compilation for small point clouds.
+            out.fill(0.0)
+            for u, v in zip(a, b):
+                out += np.square(u[:, None] - v[None, :])
+            np.sqrt(out, out=out)
+        else:
+            from flash_ph._numba_utils import _distance_tile
+
+            _distance_tile(a, b, out)
+        return torch.from_numpy(out)
+
     # The matrix-product identity loses small distances at large offsets.
-    # Float64 matches the filtration and keeps extreme scales in range.
     return torch.cdist(
         x.double(), y.double(), compute_mode="donot_use_mm_for_euclid_dist",
     )
 
 
 def _tiled_knn(pts: Tensor, k: int, tile: int = 4096) -> Tensor:
-    """Compute k-th nearest neighbor distance per point via tiled cdist.
+    """Compute k-th nearest neighbor distance per point in tiles.
 
-    Workspace is O(tile^2 + tile * min(k, n-k)) plus the n outputs.
+    Workspace is O(tile^2 + tile * (d + min(k, n-k))) plus the n outputs.
     Each query block maintains its own running candidates across target blocks.
     Returns (n,) tensor of k-th NN Euclidean distances.
     """

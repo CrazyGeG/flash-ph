@@ -1,6 +1,7 @@
 """Precision and layout contracts for public queries."""
 
 import math
+import os
 
 import numpy as np
 import pytest
@@ -39,6 +40,51 @@ def test_just_beyond_enclosing_radius():
     assert torch.equal(h1, rips_persistence(_square(), math.inf)[1])
     assert r == math.sqrt(2)
     assert torch.isinf(rips_persistence(_square(), r)[1][0, 1])
+
+
+@pytest.fixture(params=["cpu", "cuda"])
+def threshold_device(request, monkeypatch):
+    if request.param == "cuda":
+        if os.environ.get("TRITON_INTERPRET") == "1":
+            from flash_ph.edges import tile_distances
+
+            monkeypatch.setattr(threshold, "_tile_distances", tile_distances)
+            return "cpu"
+        if not torch.cuda.is_available():
+            pytest.skip("requires CUDA or TRITON_INTERPRET=1")
+    return request.param
+
+
+@pytest.mark.parametrize("points", [
+    # A tree reduction can add the first and third squares before the second.
+    [[0, 0, 0], [3, 27, 2**29]],
+    # A fused final multiply-add also makes the result one ulp too low.
+    [[0, 0, 9], [0, 2**29, 2**29]],
+])
+def test_threshold_coordinate_order(threshold_device, points):
+    x = torch.tensor(points, device=threshold_device, dtype=torch.float32)
+    a, b, c = (float(u - v) for u, v in zip(*points))
+    ordered = math.sqrt((a * a + b * b) + c * c)
+    assert enclosing_radius(x) == auto_threshold(x, k=1) == ordered
+    at = rips_persistence(x, ordered, 0)[0]
+    above = rips_persistence(x, math.nextafter(ordered, math.inf), 0)[0]
+    assert torch.isposinf(at[:, 1]).sum().item() == 2
+    assert torch.isposinf(above[:, 1]).sum().item() == 1
+
+
+@pytest.mark.parametrize("n", [33, 257])
+def test_threshold_strided_partial_tiles(threshold_device, n):
+    g = torch.Generator().manual_seed(19)
+    x = torch.randn(n, 6, generator=g, device="cpu")
+    y = torch.randn(3, n + 2, generator=g, device="cpu")
+    x, y = x.to(threshold_device)[:, ::2], y.to(threshold_device).T
+    actual = threshold._tile_distances(x, y)
+    expected = np.zeros((len(x), len(y)), dtype=np.float64)
+    for a, b in zip(x.cpu().double().numpy().T, y.cpu().double().numpy().T):
+        delta = a[:, None] - b[None, :]
+        expected += delta * delta
+    assert actual.dtype == torch.float64 and actual.device == x.device
+    np.testing.assert_array_equal(actual.cpu().numpy(), np.sqrt(expected))
 
 
 def test_extreme_thresholds():

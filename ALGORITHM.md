@@ -224,15 +224,23 @@ all entries at once, then equal entries cancel. Forest edges are paired in H0 an
 out. This is the gradient flow of a discrete Morse function, as in the distilled
 filtration of Koyama, Robins and Turner
 ([arXiv:2412.07805](https://arxiv.org/abs/2412.07805)). The result has a row per
-critical triangle and a column per birth.
+critical triangle and a column per birth. For 29,339 conformations of a ring of 11
+atoms with 2.5 million edges, that is 102,332 rows, 48,641 columns and 468,589 entries.
 
-One CPU thread reduces it by cohomology, latest birth first. The working column is
-a bit set. Two coarser levels mark words that may be nonzero and are only cleaned
-while looking for the next pivot, so adding an entry needs no branch. Reduced
-columns with more than one row per four words are stored as words and added word by
-word, which matters most for points on high-dimensional spheres. For 29,339
-conformations of a ring of 11 atoms with 2.5 million edges, the matrix has 48,641
-columns, 102,332 rows and 468,589 entries.
+Pairs of births and triangles do not change if an earlier row or column is added to a
+later one. The GPU does this with short rows and short columns in turn
+(`kernels/pairing.py`). If a triangle has two births, the younger one is replaced by the
+older one in all later triangles. If it has a single birth, that birth drops out of them.
+If it is also the first triangle with its youngest birth, the two are a pair, and both
+leave the matrix. Columns are treated in the same way, the latest birth first. Three to
+eleven passes take 1 to 6 ms.
+
+One CPU thread reduces what is left, the first triangle first. Each triangle ends the
+youngest class that is left in its boundary. From then on, that birth stands for the sum
+of the other ones there. Such a sum is expanded only when a triangle needs it, and stored
+again in its simplified form, like a path in a union-find. If the sums get too long,
+reduced rows are stored as bits instead. Matrices with at most 8,192 births and 131,072
+entries skip the passes on the GPU.
 
 **Stopping early.** Call an edge open if its link is empty. If all lengths differ,
 the open edges form the relative neighbourhood graph. Only they join components or
@@ -491,8 +499,8 @@ has additional costs for sparse supports, simplex keys and requested outputs.
 ### CPU Memory
 
 The giotto-ph handoff stores $O(n+E)$ COO entries, including the diagonal.
-Automatic H1 diagrams only hold the matrix of births and critical triangles
-and its reduced columns. CPU simplex pairs store their residual columns in a
+Automatic H1 diagrams only hold what the GPU leaves of the matrix of births and
+critical triangles, and its reduced rows. CPU simplex pairs store their residual columns in a
 pool and raise `MemoryError` if it exceeds its capacity.
 
 ### CUDA reduction tradeoffs

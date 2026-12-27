@@ -354,6 +354,28 @@ def test_links_beyond_the_search_width_use_giotto(monkeypatch):
         assert torch.equal(a, b)
 
 
+def test_too_many_critical_triangles_use_giotto(monkeypatch):
+    x = _cloud("3", 150, 6)
+    expected = rips_persistence(x, .8)
+    monkeypatch.setattr(rips_h1, "_CAPACITY", 1)
+    monkeypatch.setattr(rips_h1, "_MAX_TRIANGLES", 60)
+    assert rips_h1.rips_h0_h1(x, .8) is None
+    for a, b in zip(expected, rips_persistence(x, .8)):
+        assert torch.equal(a, b)
+
+
+def test_critical_triangles_are_counted_with_int64():
+    f = _graph(_cloud("3", 150, 6), .8)
+    E = len(f.length)
+    faces, triangles = _search(f)
+    count = torch.tensor([2 ** 31 + 7], device="cuda")
+    out = torch.full((4, 3), -5, dtype=torch.int32, device="cuda")
+    rips_h1.kernels.link_components[(E,)](
+        torch.arange(E, dtype=torch.int32, device="cuda"), f.edge, f.near, f.near_rank,
+        f.ptr, f.vertex, f.rank, faces, count, out, 4, f.degree.bit_length(), WIDTH=256)
+    assert int(count) == 2 ** 31 + 7 + len(triangles) and (out == -5).all()
+
+
 def test_graphs_without_triangles():
     square = torch.tensor([[0., 0.], [1., 0.], [1., 1.], [0., 1.], [9., 9.]], device="cuda")
     h0, h1 = rips_persistence(square, 1.2)

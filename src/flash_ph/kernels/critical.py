@@ -87,7 +87,7 @@ def link_components(
         pick = tl.min(order, 0)
         here = lane == (pick % WIDTH)
         if pick >= WIDTH:
-            slot = tl.atomic_add(COUNT, 1)
+            slot = tl.atomic_add(COUNT, tl.full([], 1, tl.int64))
             if slot < CAPACITY:
                 tl.store(OUT + 3 * slot, e)
                 tl.store(OUT + 3 * slot + 1, tl.sum(tl.where(here, to_a, 0), 0))
@@ -162,15 +162,17 @@ def connected_links(
     else:
         new = old + size
         possible = tl.load(new + a * W + lane, on, 0) & tl.load(new + b * W + lane, on, 0)
-        certain = tl.zeros([WORDS], tl.int32)
         # A common neighbour in a much older graph lies between a and b and sees
         # most of the link.
         far = BITS + tl.maximum(tl.load(GRAPH + index) - BACK, 0) * size
         centre = tl.load(far + a * W + lane, on, 0) & tl.load(far + b * W + lane, on, 0)
         y, ok = _first_bit(centre, lane)
-        if ~ok:
-            certain = tl.load(old + a * W + lane, on, 0) & tl.load(old + b * W + lane, on, 0)
-            y, ok = _first_bit(certain, lane)
+        # Without a branch, which Triton 3.1 and 3.2 cannot compile here.
+        certain = tl.load(old + a * W + lane, on & ~ok, 0)
+        certain = certain & tl.load(old + b * W + lane, on & ~ok, 0)
+        other, some = _first_bit(certain, lane)
+        y = tl.where(ok, y, other)
+        ok = ok | some
     reached = tl.where(lane == (y >> 5), 1 << (y & 31), 0)
     reached = reached | (_row(old, RANKS, y, N, W, lane, on & ok, e, EXACT) & possible)
     todo = tl.where(ok, possible & ~reached, 0)

@@ -90,7 +90,8 @@ def test_random_clouds(device, monkeypatch, boxes, d, kind):
 
 @cuda
 @pytest.mark.parametrize("boxes", [False, True])
-@pytest.mark.parametrize("cutoff", [2.0 ** -140, 2.0 ** -149, 1e-30, 1e38, 3e38])
+@pytest.mark.parametrize("cutoff", [
+    5e-324, 1e-300, 2.0 ** -150, 2.0 ** -149, 2.0 ** -140, 1e-30, 1e38, 3e38])
 def test_cutoffs_far_from_the_coordinates(device, monkeypatch, boxes, cutoff):
     """Neither squares nor scaled coordinates may leave the range that decides."""
     if boxes:
@@ -122,6 +123,36 @@ def test_boxes_rule_out_distant_tiles(monkeypatch):
     # The first launch compares blocks, the second one points.
     assert len(launched) == 2 and launched[1] < 625 * 626 // 2 // 20
     assert len(i) == len(_reference(x, .01)[0])
+
+
+@cuda
+def test_boxes_are_compared_in_parts(device, monkeypatch):
+    monkeypatch.setattr(edges, "ALL_TILES", 1)
+    monkeypatch.setattr(edges, "_MAX_TILES", 1100)
+    launched = []
+    mark = edges._mark
+    monkeypatch.setattr(edges, "_mark", lambda f, i, j: launched.append(len(i)) or mark(f, i, j))
+    x = torch.rand(50_000, 2, generator=torch.Generator().manual_seed(0))
+    _check(x, .004, device)
+    # 49 blocks of blocks have 1,225 pairs.
+    assert launched[:2] == [1100, 125] and max(launched) == 1100
+
+
+@cuda
+@pytest.mark.parametrize("boxes", [False, True])
+@pytest.mark.parametrize("budget", [0, 5000, 1 << 24])
+def test_many_pairs_at_the_cutoff(device, monkeypatch, boxes, budget):
+    """Float32 cannot rule out any pair here, but only repeated points are edges."""
+    if boxes:
+        monkeypatch.setattr(edges, "ALL_TILES", 1)
+        monkeypatch.setattr(edges, "_MAX_TILES", 5)
+    monkeypatch.setattr(edges, "_MAX_UNCLEAR", budget)
+    x = torch.eye(20).repeat_interleave(21, 0)
+    _check(x, math.sqrt(2), device)
+    _check(x, math.nextafter(math.sqrt(2), 2), device)
+    tiles, marked, unclear = edges.near_tiles(x.to(device), math.sqrt(2))
+    assert marked == int(tiles.size.sum()) == 20 * 21 * 10 + unclear
+    assert unclear <= budget and (budget < 1 << 24 or unclear == 190 * 21 ** 2)
 
 
 @pytest.mark.parametrize("d", [1, 2, 7])
@@ -189,6 +220,20 @@ def test_matrix_limits():
         assert not edges.fits_matrix(x)
         with pytest.raises(ValueError, match="no matrix"):
             edges.length_matrix(x, 1.)
+
+
+@cuda
+def test_versions_of_triton_that_flush_subnormals_use_lists(monkeypatch):
+    from flash_ph import rips_persistence
+
+    assert edges._keeps_subnormals()
+    x = torch.rand(2000, 2, generator=torch.Generator().manual_seed(0)).cuda()
+    expected = rips_persistence(x, INF)
+    monkeypatch.setattr(edges, "_keeps_subnormals", lambda: False)
+    monkeypatch.setattr(edges, "length_matrix", None)
+    assert not edges.fits_matrix(x)
+    for a, b in zip(rips_persistence(x, INF), expected):
+        assert torch.equal(a, b)
 
 
 @cuda

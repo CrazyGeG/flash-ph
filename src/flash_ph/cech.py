@@ -223,7 +223,9 @@ def cech_persistence(
     if not points.is_cuda:
         raise RuntimeError("cech_persistence requires CUDA")
     n = len(points)
-    cutoff = 4 * float(max_radius) ** 2
+    max_radius = float(max_radius)
+    # Repeated points meet at radius 0, also if this square underflows.
+    cutoff = max(4 * max_radius ** 2, 5e-324) if max_radius else 0.0
     with torch.cuda.device(points.device), _full_precision():
         h0 = points.new_zeros((n, 2), dtype=torch.float32)
         h0[:, 1] = torch.inf
@@ -231,10 +233,18 @@ def cech_persistence(
             return [h0] + [h0[:0].clone()] * max_dim
 
         if max_dim == 0:
-            from flash_ph.persistence import rips_persistence
+            from flash_ph.cech_stream import _squared
+            from flash_ph.edges import edge_list
 
-            h0 = rips_persistence(points, 2 * float(max_radius), max_dim=0)[0]
-            return [h0 / 2]
+            # Rips lengths are rounded differently. The same sums as for H1 decide.
+            reach = 2 * max_radius * (1 + points.shape[1] * 2.0 ** -50)
+            i, j, _ = edge_list(points, reach)
+            value = _squared(points, i, j)
+            keep = value < cutoff
+            value, order = value[keep].sort(stable=True)
+            forest = spanning_forest(i[keep][order], j[keep][order], n)
+            h0[:len(forest), 1] = _radii(value[forest])
+            return [h0]
 
         # Repeated points only add zero H0 bars, but would give very many simplices.
         points = points.unique(dim=0)
@@ -249,7 +259,7 @@ def cech_persistence(
         if n > limit:
             from flash_ph.cech_stream import stream_diagrams
 
-            result = stream_diagrams(points, float(max_radius))
+            result = stream_diagrams(points, max_radius)
             if result is not None:
                 h0[repeats:] = result[0]
                 h1 = result[1]

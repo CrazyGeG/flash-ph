@@ -64,18 +64,6 @@ def _store_bits(pair, BITS, COUNTS, SIZE, t):
 
 
 @triton.jit
-def matrix_bits(M, TI, TJ, BITS, COUNTS, SIZE, n, limit):
-    """Mark the pairs of each tile whose entry of a symmetric matrix is below ``limit``."""
-    t = tl.program_id(0)
-    lane = tl.arange(0, 32)
-    i = tl.load(TI + t) * 32 + lane
-    j = tl.load(TJ + t) * 32 + lane
-    pair = (i[:, None] < j[None, :]) & (j[None, :] < n)
-    pair = pair & (tl.load(M + i[:, None] * n + j[None, :], pair, float("inf")) < limit)
-    _store_bits(pair, BITS, COUNTS, SIZE, t)
-
-
-@triton.jit
 def exact_bits(X, TI, TJ, BITS, COUNTS, SIZE, CUTOFF, n, d):
     """Mark the pairs of each tile whose reference length is below the cutoff.
 

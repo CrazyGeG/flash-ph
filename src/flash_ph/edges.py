@@ -162,13 +162,6 @@ def near_tiles(
     return Tiles(*map(torch.cat, zip(*parts))), marked, unsure
 
 
-def matrix_tiles(matrix: Tensor, limit: float) -> Tiles:
-    """Tiles that mark the entries of a symmetric matrix below ``limit``."""
-    n = len(matrix)
-    return _mark(lambda grid, *tiles: kernels.matrix_bits[grid](matrix, *tiles, n, limit),
-                 *_upper(triton.cdiv(n, 32), matrix.device))
-
-
 def _slabs(tiles: Tiles):
     """Consecutive parts with about ``_MAX_TILES`` marked pairs."""
     start = tiles.size.cumsum(0) - tiles.size

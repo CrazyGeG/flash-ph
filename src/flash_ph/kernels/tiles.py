@@ -254,10 +254,51 @@ def neighbours(TI, TJ, BITS, START, OFFSET, PTR, RANK, VERTEX, VERTEX_RANK, SLOT
 
 
 @triton.jit
-def sort_rows(ROWS, PTR, VERTEX, VERTEX_RANK, NEAR, NEAR_RANK, PLACE, WIDTH: tl.constexpr):
+def lookup_tables(TI, TJ, BITS, OFFSET, PTR, TABLE, SIDES, blocks):
+    """Where to find the edge between any two points.
+
+    TABLE names, for two blocks, one side of their tile. For each point of the
+    first block, that side has a mask of its neighbours in the second one and, in
+    the upper half, the position of the first of them in its list by vertex.
+    """
+    t = tl.program_id(0)
+    lane = tl.arange(0, 32)
+    i = tl.load(TI + t)
+    j = tl.load(TJ + t)
+    row = tl.load(BITS + 32 * t.to(tl.int64) + lane)
+    pair = (row[:, None] >> lane[None, :]) & 1
+    column = tl.sum(pair << lane[:, None], 0)
+    side = OFFSET + 64 * t.to(tl.int64)
+    first = tl.load(PTR + i * 32 + lane) + tl.load(side + 32 + lane)
+    second = tl.load(PTR + j * 32 + lane) + tl.load(side + lane)
+    if i == j:
+        # Smaller neighbours come first in the lists.
+        row = row | column
+        first = second
+    out = SIDES + 64 * t.to(tl.int64) + lane
+    tl.store(out, (first.to(tl.int64) << 32) | (row.to(tl.int64) & 4294967295))
+    tl.store(out + 32, (second.to(tl.int64) << 32) | (column.to(tl.int64) & 4294967295))
+    tl.store(TABLE + i.to(tl.int64) * blocks + j, 2 * t)
+    if i != j:
+        tl.store(TABLE + j.to(tl.int64) * blocks + i, 2 * t + 1)
+
+
+@triton.jit
+def lower_bound(KEY, lo, hi, value, steps):
+    """First position from lo to hi - 1 whose key is not below ``value``, or hi."""
+    for _ in range(steps):
+        mid = lo + ((hi - lo) >> 1)
+        less = tl.load(KEY + mid, lo < hi, 0) < value
+        lo = tl.where((lo < hi) & less, mid + 1, lo)
+        hi = tl.where(less, hi, mid)
+    return lo
+
+
+@triton.jit
+def sort_rows(ROWS, PTR, VERTEX, VERTEX_RANK, NEAR, NEAR_RANK, EARLIER, WIDTH: tl.constexpr):
     """Sort one neighbour list per program by rank, in registers.
 
-    PLACE gets, for each entry of the list by vertex, how many are earlier.
+    EARLIER gets, for each entry of the list by vertex, how many are earlier.
     """
     row = tl.load(ROWS + tl.program_id(0))
     lane = tl.arange(0, WIDTH)
@@ -268,32 +309,27 @@ def sort_rows(ROWS, PTR, VERTEX, VERTEX_RANK, NEAR, NEAR_RANK, PLACE, WIDTH: tl.
     at = start + (key & 4294967295).to(tl.int32)
     tl.store(NEAR + start + lane, tl.load(VERTEX + at, on, 0), on)
     tl.store(NEAR_RANK + start + lane, (key >> 32).to(tl.int32), on)
-    tl.store(PLACE + at, lane, on)
+    tl.store(EARLIER + at, lane, on)
 
 
 @triton.jit
-def orient(I, J, RANK, SLOT, PLACE, PTR, EDGE, SIZE, count, BLOCK: tl.constexpr):
-    """Store (a, b, start, size) for each edge ab, at its rank.
+def orient(EDGES, I, J, RANK, SLOT, EARLIER, ROWS, count, BLOCK: tl.constexpr):
+    """Store (rank, a, b, size) for the edges ab at some positions in tile order.
 
-    End a has at most as many earlier neighbours as b. They are the ``size``
-    entries from ``start`` on of the lists by rank. SIZE keeps the tile order.
+    End a has at most as many earlier neighbours as b. They are the first
+    ``size`` entries in its list by rank.
     """
-    e = tl.program_id(0) * BLOCK + tl.arange(0, BLOCK)
-    on = e < count
-    i = tl.load(I + e, on, 0)
-    j = tl.load(J + e, on, 0)
-    slot = SLOT + 2 * e.to(tl.int64)
-    at_i = tl.load(PLACE + tl.load(slot, on, 0), on, 0)
-    at_j = tl.load(PLACE + tl.load(slot + 1, on, 0), on, 0)
-    swap = at_j < at_i
-    a = tl.where(swap, j, i)
-    b = tl.where(swap, i, j)
-    start = tl.load(PTR + a, on, 0)
-    size = tl.minimum(at_i, at_j)
-    # Ranks are scattered in memory, so each row is written at once.
-    column = tl.arange(0, 4)[None, :]
-    row = tl.where(column == 0, a[:, None], tl.where(
-        column == 1, b[:, None], tl.where(column == 2, start[:, None], size[:, None])))
-    out = EDGE + 4 * tl.load(RANK + e, on, 0).to(tl.int64)
-    tl.store(out[:, None] + column, row, on[:, None])
-    tl.store(SIZE + e, size, on)
+    index = tl.program_id(0) * BLOCK + tl.arange(0, BLOCK)
+    on = index < count
+    t = tl.load(EDGES + index, on, 0)
+    i = tl.load(I + t, on, 0)
+    j = tl.load(J + t, on, 0)
+    slot = SLOT + 2 * t
+    size_i = tl.load(EARLIER + tl.load(slot, on, 0), on, 0)
+    size_j = tl.load(EARLIER + tl.load(slot + 1, on, 0), on, 0)
+    swap = size_j < size_i
+    out = ROWS + 4 * index.to(tl.int64)
+    tl.store(out, tl.load(RANK + t, on, 0), on)
+    tl.store(out + 1, tl.where(swap, j, i), on)
+    tl.store(out + 2, tl.where(swap, i, j), on)
+    tl.store(out + 3, tl.minimum(size_i, size_j), on)

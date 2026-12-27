@@ -4,8 +4,8 @@ The link of edge ab holds the common neighbours of a and b by earlier edges,
 joined by the earlier edges among them.
 
 1. An edge with an empty link joins two components or starts an H1 class.
-2. Any other edge ab is paired with a first triangle abx at the same value. In
-   later boundaries, the earlier edges ax and xb can replace ab.
+2. Any other edge ab is paired with a first triangle abx at the same value, for
+   any vertex x of its link. In later boundaries, ax and xb can replace ab.
 3. If the link is connected, every other triangle at ab has a boundary that is
    a sum of earlier ones, and ends nothing. In general one critical triangle
    per further component is enough (Koyama, Mémoli, Robins and Turner,
@@ -30,6 +30,8 @@ from flash_ph.kernels import critical as kernels
 from flash_ph.rips_graph import Graph
 from flash_ph.rips_prefix import find_prefixes, first_limit, next_limit
 
+# Largest share of the links that a search from coordinates may leave open.
+_LEFT = 1 / 2
 # Lanes of the link search. An edge needs one per earlier neighbour of an end.
 _WIDTHS = (32, 64, 128, 256, 512, 1024, 2048, 4096, 8192, 16384)
 # Dense graphs: points, first edge per point, fewest edges, growth between the
@@ -86,7 +88,8 @@ def _settle_connected(graph: Graph, faces: Tensor, begin: int, end: int) -> bool
 
     ratio = (end / first) ** (1 / graphs)
     bounds = [round(first * ratio ** g) for g in range(graphs)] + [end]
-    i, j = graph.edge[:end, 0].long(), graph.edge[:end, 1].long()
+    ends = graph.ends(slice(end))
+    i, j = ends.long().T
     ranks = torch.full((n * n,), torch.iinfo(torch.int32).max,
                        dtype=torch.int32, device=device)
     rank = torch.arange(end, dtype=torch.int32, device=device)
@@ -107,7 +110,7 @@ def _settle_connected(graph: Graph, faces: Tensor, begin: int, end: int) -> bool
         _add_bits(bits, index, i[part], j[part])
         torch.cumsum(bits, 0, dtype=torch.int32, out=bits)
         kernels.connected_links[(part.stop - part.start,)](
-            rank[part], graph.edge, (index - 1).int(), bits, ranks, faces,
+            rank[part], ends, (index - 1).int(), bits, ranks, faces,
             n, words, max(1, round(math.log(3) / math.log(ratio))),
             WORDS=lanes, TRIES=40, EXACT=False, num_warps=max(1, lanes // 256),
         )
@@ -116,7 +119,7 @@ def _settle_connected(graph: Graph, faces: Tensor, begin: int, end: int) -> bool
     left = _unsettled(faces, first, end)
     if len(left):
         kernels.connected_links[(len(left),)](
-            left, graph.edge, torch.zeros_like(left), base, ranks, faces,
+            left, ends, torch.zeros_like(left), base, ranks, faces,
             n, words, 0, WORDS=lanes, TRIES=200, EXACT=True,
             num_warps=min(8, max(1, lanes // 32)),
         )
@@ -127,6 +130,27 @@ def _unsettled(faces: Tensor, begin: int, end: int) -> Tensor:
     return (faces[begin:end, 0] == -2).nonzero()[:, 0].int() + begin
 
 
+def _settle_central(graph: Graph, faces: Tensor, begin: int, end: int) -> Tensor | None:
+    """Fill ``faces`` for links with a vertex that provably sees all others.
+
+    Returns rows of the edges that are left, or None if a search in the lists is
+    faster for all.
+    """
+    axes = graph.axes(begin, end)
+    if axes is None:
+        return None
+    x, margin = axes
+    d, n = x.shape
+    left = graph.order.new_empty((int((end - begin) * _LEFT), 4))
+    count = torch.zeros(1, dtype=torch.int64, device=x.device)
+    kernels.central_links[(n,)](
+        x, graph.near, graph.near_rank, *graph.lookup(), faces, left, count, len(left),
+        n, d, begin, end, margin, BY_RANK=2 * (end - begin) < len(graph.order),
+        LOOKUP=len(graph.table) > 0, num_warps=1)
+    found = int(count)
+    return left[:found] if found <= len(left) else None
+
+
 def _critical_triangles(graph: Graph, faces: Tensor, begin: int, end: int) -> Tensor | None:
     """Search the links of edges ``begin`` to ``end``.
 
@@ -134,32 +158,38 @@ def _critical_triangles(graph: Graph, faces: Tensor, begin: int, end: int) -> Te
     triangle, or -1. Returns critical triangles as sorted rows of edges, last
     edge first, or None if a link is too wide or they are too many.
     """
-    # Programs that run together then read the same neighbour lists.
-    todo, size = graph.order, graph.order_size
-    if begin or end < len(todo):
-        keep = (todo >= begin) & (todo < end)
-        todo, size = todo[keep], size[keep]
-    if _settle_connected(graph, faces, begin, end):
-        keep = faces[todo, 0] == -2
-        todo, size = todo[keep], size[keep]
-    widths = torch.tensor(_WIDTHS, dtype=torch.int32, device=todo.device)
-    kind, order = torch.searchsorted(widths, size).to(torch.uint8).sort(stable=True)
-    todo = todo[order]
-    kinds = torch.arange(len(_WIDTHS), dtype=torch.uint8, device=todo.device)
+    device = faces.device
+    dense = _settle_connected(graph, faces, begin, end)
+    rows = None if dense else _settle_central(graph, faces, begin, end)
+    if rows is None:
+        # In tile order, programs that run together read the same neighbour lists.
+        rank = graph.order
+        if dense:
+            todo = (faces[rank.clamp_max(end - 1), 0] == -2) & (rank >= begin) & (rank < end)
+            at = todo.nonzero()[:, 0]
+        elif end - begin < len(rank):
+            at = ((rank >= begin) & (rank < end)).nonzero()[:, 0]
+        else:
+            at = torch.arange(len(rank), device=device)
+        rows = graph.rows(at)
+    widths = torch.tensor(_WIDTHS, dtype=torch.int32, device=device)
+    kind = torch.searchsorted(widths, rows[:, 3].contiguous()).to(torch.uint8)
+    kind, order = kind.sort(stable=True)
+    kinds = torch.arange(len(_WIDTHS), dtype=torch.uint8, device=device)
     stops = torch.searchsorted(kind, kinds, right=True).tolist()
-    if stops[-1] < len(todo):
+    if stops[-1] < len(rows):
         return None
-    steps = graph.degree.bit_length()
-    capacity = max(_CAPACITY, len(todo) // 4)
+    capacity = max(_CAPACITY, len(rows) // 4)
     while True:
-        count = torch.zeros(1, dtype=torch.int64, device=todo.device)
-        out = torch.empty((capacity, 3), dtype=torch.int32, device=todo.device)
+        count = torch.zeros(1, dtype=torch.int64, device=device)
+        out = torch.empty((capacity, 3), dtype=torch.int32, device=device)
         for width, start, stop in zip(_WIDTHS, [0] + stops, stops):
             if start < stop:
                 kernels.link_components[(stop - start,)](
-                    todo[start:stop], graph.edge, graph.near, graph.near_rank,
-                    graph.ptr, graph.vertex, graph.rank, faces, count, out,
-                    capacity, steps, WIDTH=width, num_warps=min(32, max(1, width // 64)),
+                    order[start:stop], rows, graph.near, graph.near_rank,
+                    *graph.lookup(), faces, count, out, capacity,
+                    WIDTH=width, LOOKUP=len(graph.table) > 0,
+                    num_warps=min(32, max(1, width // 64)),
                 )
         found = int(count)
         if found <= capacity:
@@ -256,7 +286,7 @@ def rips_h0_h1(points: Tensor, cutoff: float) -> tuple[Tensor, Tensor] | None:
         keep = late_length >= limit
         late, late_length = late[keep], late_length[keep]
         length = torch.cat((graph.length[open_], late_length))
-        ends = torch.cat((graph.edge[open_, :2], late))
+        ends = torch.cat((graph.ends(open_), late))
         joins = spanning_forest(*ends.T.contiguous(), n)
         starts = torch.ones_like(length, dtype=torch.bool)
         starts[joins] = False

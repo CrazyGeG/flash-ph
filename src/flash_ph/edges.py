@@ -99,7 +99,7 @@ def _screen(cutoff: float, d: int) -> tuple[float, float]:
     return cutoff * cutoff * (1 - min(margin, 0.5)), cutoff * cutoff * (1 + margin)
 
 
-def _screened(points: Tensor, cutoff: float) -> tuple[Tensor, float, float]:
+def screened(points: Tensor, cutoff: float) -> tuple[Tensor, float, float]:
     """Coordinates with one row per axis, and the bounds for their squares.
 
     A power of two scales the cutoff to about 1. In float32 this is exact, except
@@ -126,7 +126,7 @@ def near_tiles(
     """
     n, d = points.shape
     device = points.device
-    x, below, above = _screened(points, cutoff)
+    x, below, above = screened(points, cutoff)
     unclear = torch.zeros(1, dtype=torch.int64, device=device)
     blocks = triton.cdiv(n, 32)
 

@@ -37,13 +37,16 @@ _LATE = 1 / 64
 class ListPrefixes:
     """Prefixes of a graph with lists for all edges."""
 
+    # A longer prefix only costs the search of its additional edges.
+    incremental = True
+
     def __init__(self, points: Tensor, cutoff: float, tiles: edges.Tiles):
         def lengths(i, j):
             value = edges.pair_lengths(points, i, j, cutoff)
             edges.check_finite(value, cutoff)
             return value.masked_fill_(value < 0, math.inf)
 
-        self.graph = build(tiles, len(points), lengths)
+        self.graph = build(tiles, points, lengths)
         self.edges = len(self.graph.length)
         self.worth_a_trial = self.edges > max(
             _LIST_EDGES[0], _LIST_EDGES[1] * len(points))
@@ -70,17 +73,36 @@ class ListPrefixes:
             share = float((self._links(rank[some]) == 0).float().mean())
             if share * len(rank) > 2 * _LATE * self.graph.n:
                 return None
+            rank = self._unsure(rank)
             rank = rank[self._links(rank) == 0]
         rank = rank.long()
-        return self.graph.edge[rank, :2], self.graph.length[rank]
+        return self.graph.ends(rank), self.graph.length[rank]
+
+    def _unsure(self, rank: Tensor) -> Tensor:
+        """Those of consecutive edges for which no nearby point settles that they are not open."""
+        graph = self.graph
+        begin = self.edges - len(rank)
+        axes = graph.axes(begin, self.edges)
+        if axes is None:
+            return rank
+        x, margin = axes
+        d, n = x.shape
+        left = rank.new_empty(len(rank) // 4)
+        count = torch.zeros(1, dtype=torch.int64, device=x.device)
+        kernels.nearby_members[(n,)](
+            x, graph.near, graph.near_rank, graph.ptr, graph.degree.bit_length(),
+            left, count, len(left), n, d, begin, self.edges, margin, num_warps=1)
+        found = int(count)
+        return left[:found].sort().values if found <= len(left) else rank
 
     def _links(self, rank: Tensor) -> Tensor:
         """Whether each edge has a nonempty link."""
         graph, block = self.graph, 64
         found = torch.empty(len(rank), dtype=torch.int8, device=rank.device)
         kernels.closes_triangle[(triton.cdiv(len(rank), block),)](
-            rank, graph.edge, graph.near, graph.ptr, graph.vertex, graph.rank, found,
-            len(rank), graph.degree.bit_length(), BLOCK=block, num_warps=2)
+            rank, graph.place, graph.i, graph.j, graph.near, graph.near_rank,
+            *graph.lookup(), found, len(rank),
+            BLOCK=block, LOOKUP=len(graph.table) > 0, num_warps=2)
         return found
 
 
@@ -88,8 +110,10 @@ class MatrixPrefixes:
     """Prefixes of a dense graph. Only the edges of a prefix are listed and sorted."""
 
     worth_a_trial = True
+    incremental = False
 
     def __init__(self, points: Tensor, cutoff: float, count: int):
+        self.points = points
         self.matrix = edges.length_matrix(points, cutoff)
         self.edges = count
         n = len(points)
@@ -112,7 +136,7 @@ class MatrixPrefixes:
 
         The edges keep their order if the limit grows.
         """
-        graph = build(edges.matrix_tiles(self.matrix, limit), len(self.matrix),
+        graph = build(edges.matrix_tiles(self.matrix, limit), self.points,
                       lambda i, j: self.matrix[i, j])
         return graph, len(graph.length)
 
@@ -194,8 +218,11 @@ def next_limit(source, limit: float, start: float | None, least: float) -> float
     """Limit of the next prefix.
 
     ``start`` is the length of the last edge that starts a class later, and
-    ``least`` a guess for the length at which the classes that are left die.
+    ``least`` a guess for the length at which the classes that are left die, or
+    infinity if they may not.
     """
+    if source.incremental and least == math.inf:
+        least = 0.0
     count = 4 * source.count(limit)
     if start is not None:
         count = max(count, 2 * source.count(start))

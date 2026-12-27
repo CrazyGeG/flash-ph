@@ -7,72 +7,261 @@ from __future__ import annotations
 
 import triton
 import triton.language as tl
+from triton.language.extra.cuda.libdevice import popc
 
-_NONE = 2147483647
+from flash_ph.kernels.tiles import lower_bound
 
-
-@triton.jit
-def _rank_to(NBR, RANK, lo, hi, x, valid, steps):
-    """Rank of the edge to x in a neighbour list sorted by vertex, or 2**31 - 1."""
-    lo = tl.where(valid, lo, 0)
-    hi = tl.where(valid, hi, 0)
-    end = hi
-    for _ in range(steps):
-        mid = lo + ((hi - lo) >> 1)
-        less = tl.load(NBR + mid, lo < hi, 0) < x
-        lo = tl.where((lo < hi) & less, mid + 1, lo)
-        hi = tl.where(less, hi, mid)
-    hit = valid & (lo < end)
-    hit = hit & (tl.load(NBR + lo, hit, -1) == x)
-    return tl.load(RANK + lo, hit, 2147483647)
+# The rank of a pair that is no edge.
+_NONE = tl.constexpr(2 ** 31 - 1)
+# The bits of infinity in float32.
+_INFINITE = tl.constexpr(0x7F800000)
+# Half the square of a length below which products of coordinates may underflow.
+_SHORT = tl.constexpr(2.0 ** -80)
 
 
 @triton.jit
-def closes_triangle(EDGES, EDGE, NEAR, PTR, NBR, RANK, OUT, count, steps, BLOCK: tl.constexpr):
-    """Whether the link of each edge has a vertex. Tries close neighbours of a first."""
+def _rank(TABLE, SIDES, PTR, NBR, RANK, blocks, steps, y, x, valid, LOOKUP: tl.constexpr):
+    """Rank of the edge xy, or 2**31 - 1.
+
+    The mask of the neighbours of y among 32 points gives the position of x in the
+    list of y. Without LOOKUP, a binary search finds it.
+    """
+    if LOOKUP:
+        side = tl.load(TABLE + (y >> 5).to(tl.int64) * blocks + (x >> 5), valid, -1)
+        hit = side >= 0
+        entry = tl.load(SIDES + 32 * side.to(tl.int64) + (y & 31), hit, 0)
+        mask = entry.to(tl.int32)
+        bit = 1 << (x & 31)
+        hit = (mask & bit) != 0
+        at = (entry >> 32).to(tl.int32) + popc(mask & (bit - 1))
+    else:
+        stop = tl.load(PTR + y + 1)
+        at = lower_bound(NBR, tl.where(valid, tl.load(PTR + y), 0),
+                         tl.where(valid, stop, 0), x, steps)
+        hit = valid & (at < stop)
+        hit = hit & (tl.load(NBR + at, hit, -1) == x)
+    return tl.load(RANK + at, hit, _NONE)
+
+
+@triton.jit
+def closes_triangle(
+    EDGES, PLACE, I, J, NEAR, NEAR_RANK, TABLE, SIDES, PTR, NBR, RANK, blocks, steps,
+    OUT, count, BLOCK: tl.constexpr, LOOKUP: tl.constexpr,
+):
+    """Whether the link of each edge has a vertex. Tries close neighbours of one end first."""
     index = tl.program_id(0) * BLOCK + tl.arange(0, BLOCK)
     valid = index < count
     e = tl.load(EDGES + index, valid, 0)
-    row = EDGE + 4 * e.to(tl.int64)
-    b = tl.load(row + 1, valid, 0)
-    at = tl.load(row + 2, valid, 0)
-    stop = at + tl.load(row + 3, valid, 0)
-    lo = tl.load(PTR + b, valid, 0)
-    hi = tl.load(PTR + b + 1, valid, 0)
+    place = tl.load(PLACE + e, valid, 0)
+    a = tl.load(I + place, valid, 0)
+    b = tl.load(J + place, valid, 0)
+    swap = tl.load(PTR + b + 1) - tl.load(PTR + b) < tl.load(PTR + a + 1) - tl.load(PTR + a)
+    y = tl.where(swap, a, b)
+    at = tl.load(PTR + tl.where(swap, b, a))
     found = tl.full((BLOCK,), False, tl.int1)
-    live = valid & (at < stop)
+    # The list has e itself at the latest.
+    live = valid & (tl.load(NEAR_RANK + at, valid, 0) < e)
     while tl.sum(live.to(tl.int32), 0) > 0:
-        x = tl.load(NEAR + at, live, -1)
-        found = found | (live & (_rank_to(NBR, RANK, lo, hi, x, live, steps) < e))
+        x = tl.load(NEAR + at, live, 0)
+        rank = _rank(TABLE, SIDES, PTR, NBR, RANK, blocks, steps, y, x, live, LOOKUP)
+        found = found | (live & (rank < e))
         at = at + 1
-        live = live & ~found & (at < stop)
+        live = live & ~found
+        live = live & (tl.load(NEAR_RANK + at, live, 0) < e)
     tl.store(OUT + index, found.to(tl.int8), valid)
 
 
 @triton.jit
+def _squares(X, a, y, use, n, d):
+    """Half the squared distances between a and the points y."""
+    total = tl.zeros([32], tl.float32)
+    for k in range(d):
+        axis = X + k.to(tl.int64) * n
+        delta = tl.load(axis + y, use, 0.0) - tl.load(axis + a)
+        total += delta * delta
+    return tl.where(use, 0.5 * total, 0.0)
+
+
+@triton.jit
+def _products(X, a, x, on, b, y, use, n, d):
+    """Inner products (x - a)(b - a) and (x - a)(y - a), and half of |x - a|^2."""
+    with_b = tl.zeros([32, 32], tl.float32)
+    with_y = tl.zeros([32, 32], tl.float32)
+    half = tl.zeros([32], tl.float32)
+    for k in range(d):
+        axis = X + k.to(tl.int64) * n
+        origin = tl.load(axis + a)
+        delta = tl.load(axis + x, on, 0.0) - origin
+        half += delta * delta
+        with_b += delta[:, None] * (tl.load(axis + b, use, 0.0) - origin)[None, :]
+        with_y += delta[:, None] * (tl.load(axis + y, use, 0.0) - origin)[None, :]
+    return with_b, with_y, (0.5 * half)[:, None]
+
+
+@triton.jit
+def nearby_members(
+    X, NEAR, NEAR_RANK, PTR, steps, LEFT, COUNT, CAPACITY, n, d, begin, end, margin,
+):
+    """List the edges whose link has no certain member among the nearest points.
+
+    One program takes a point a and 32 edges ab with b > a at a time, and tests the
+    32 nearest neighbours of a like ``central_links``.
+    """
+    a = tl.program_id(0)
+    lane = tl.arange(0, 32)
+    start = tl.load(PTR + a)
+    stop = tl.load(PTR + a + 1)
+    on = start + lane < stop
+    x = tl.load(NEAR + start + lane, on, 0)
+    to_a = tl.load(NEAR_RANK + start + lane, on, _NONE)
+    at = lower_bound(NEAR_RANK, start, stop, begin, steps)
+    stop = lower_bound(NEAR_RANK, start, stop, end, steps)
+    while at < stop:
+        e = tl.load(NEAR_RANK + at + lane, at + lane < stop, -1)
+        b = tl.load(NEAR + at + lane, at + lane < stop, 0)
+        mine = (e >= 0) & (b > a)
+        half = _squares(X, a, b, mine, n, d)
+        with_b, _, own = _products(X, a, x, on, b, b, mine, n, d)
+        member = (to_a[:, None] < e[None, :]) & (with_b - own > (half * margin)[None, :])
+        closed = (tl.max(member.to(tl.int32), 0) > 0) & (half >= _SHORT)
+        left = mine & ~closed
+        one = left.to(tl.int64)
+        found = tl.sum(one, 0)
+        if found > 0:
+            slot = tl.atomic_add(COUNT, found) + tl.cumsum(one, 0) - 1
+            tl.store(LEFT + slot, e, left & (slot < CAPACITY))
+        at += 32
+
+
+@triton.jit
+def central_links(
+    X, NEAR, NEAR_RANK, TABLE, SIDES, PTR, NBR, RANK, blocks, steps,
+    FACES, LEFT, COUNT, CAPACITY, n, d, begin, end, margin,
+    BY_RANK: tl.constexpr, LOOKUP: tl.constexpr,
+):
+    """Settle most links from coordinates, one point a per program.
+
+    Takes 32 edges ab with b > a at a time, and 32 neighbours x of a. The edges
+    share the coordinates of all x, so that they stay in registers. All such b
+    follow each other in the list by index, those of few ranks in the other one.
+
+    A float32 comparison is certain if it is off by more than ``margin`` times
+    |ab|^2 / 2. A link without a possible member is empty. If one certain member,
+    the closest to the middle of ab, is certainly joined to all other possible
+    ones, the link is connected. FACES gets its edges to a and b, or -1.
+    Other edges go to LEFT as rows (rank, a, b, size), like those of ``orient``.
+    """
+    a = tl.program_id(0)
+    start = tl.load(PTR + a)
+    stop = tl.load(PTR + a + 1)
+    lane = tl.arange(0, 32)
+    if BY_RANK:
+        at = lower_bound(NEAR_RANK, start, stop, begin, steps)
+        until = lower_bound(NEAR_RANK, start, stop, end, steps)
+    else:
+        at = lower_bound(NBR, start, stop, a, steps)
+        until = stop
+    while at < until:
+        on = at + lane < until
+        if BY_RANK:
+            e = tl.load(NEAR_RANK + at + lane, on, -1)
+            b = tl.load(NEAR + at + lane, on, 0)
+        else:
+            e = tl.load(RANK + at + lane, on, -1)
+            b = tl.load(NBR + at + lane, on, 0)
+        mine = (e >= begin) & (e < end) & (b > a)
+        last = tl.max(tl.where(mine, e, -1), 0)
+        if last >= 0:
+            half = _squares(X, a, b, mine, n, d)
+            slack = half * margin
+            closest = tl.full([32], _INFINITE, tl.int32)
+            pick = tl.zeros([32], tl.int32)
+            some = tl.zeros([32], tl.int1)
+            c = start
+            more = c < stop
+            while more:
+                on = c + lane < stop
+                x = tl.load(NEAR + c + lane, on, 0)
+                early = tl.load(NEAR_RANK + c + lane, on, _NONE)[:, None] < e[None, :]
+                with_b, _, own = _products(X, a, x, on, b, b, mine, n, d)
+                # Half of |ab|^2 - |xb|^2.
+                gain = with_b - own
+                possible = early & (gain > -slack[None, :])
+                some = some | (tl.max(possible.to(tl.int32), 0) > 0)
+                middle = tl.maximum(own - gain + 0.5 * half[None, :], 0.0)
+                key = (middle.to(tl.int32, bitcast=True) & -32) | lane[:, None]
+                key = tl.min(tl.where(early & (gain > slack[None, :]), key, _INFINITE), 0)
+                pick = tl.where(key < closest, c + (key & 31), pick)
+                closest = tl.minimum(closest, key)
+                c += 32
+                more = c < stop
+                if more:
+                    more = tl.load(NEAR_RANK + c) < last
+            root = closest < _INFINITE
+            y = tl.load(NEAR + pick, root, 0)
+            level = _squares(X, a, y, root, n, d) - half
+            apart = tl.zeros([32], tl.int1)
+            c = start
+            more = tl.max(root.to(tl.int32), 0) > 0
+            while more:
+                on = c + lane < stop
+                x = tl.load(NEAR + c + lane, on, 0)
+                early = tl.load(NEAR_RANK + c + lane, on, _NONE)[:, None] < e[None, :]
+                with_b, with_y, own = _products(X, a, x, on, b, y, mine, n, d)
+                possible = early & (with_b - own > -slack[None, :])
+                joined = with_y - own - level[None, :] > slack[None, :]
+                joined = joined | (x[:, None] == y[None, :])
+                apart = apart | (tl.max((possible & ~joined).to(tl.int32), 0) > 0)
+                c += 32
+                more = c < stop
+                if more:
+                    more = tl.load(NEAR_RANK + c) < last
+            left = mine & ((half < _SHORT) | (some & (~root | apart)))
+            done = mine & root & ~left
+            face = tl.where(done, tl.load(NEAR_RANK + pick, done, 0), -1)
+            other = _rank(TABLE, SIDES, PTR, NBR, RANK, blocks, steps, b, y, done, LOOKUP)
+            out = FACES + 2 * e.to(tl.int64)
+            tl.store(out, face, mine & ~left)
+            tl.store(out + 1, tl.where(done, other, -1), mine & ~left)
+            one = left.to(tl.int64)
+            found = tl.sum(one, 0)
+            if found > 0:
+                slot = tl.atomic_add(COUNT, found) + tl.cumsum(one, 0) - 1
+                size = lower_bound(NEAR_RANK, tl.where(left, start, 0),
+                                   tl.where(left, stop, 0), e, steps) - start
+                left = left & (slot < CAPACITY)
+                tl.store(LEFT + 4 * slot, e, left)
+                tl.store(LEFT + 4 * slot + 1, a, left)
+                tl.store(LEFT + 4 * slot + 2, b, left)
+                tl.store(LEFT + 4 * slot + 3, size, left)
+        at += 32
+
+
+@triton.jit
 def link_components(
-    EDGES, EDGE, NEAR, NEAR_RANK, PTR, NBR, RANK,
-    FACES, COUNT, OUT, CAPACITY, steps, WIDTH: tl.constexpr,
+    ORDER, EDGES, NEAR, NEAR_RANK, TABLE, SIDES, PTR, NBR, RANK, blocks, steps,
+    FACES, COUNT, OUT, CAPACITY, WIDTH: tl.constexpr, LOOKUP: tl.constexpr,
 ):
     """Search the link of one edge per program, with one lane per earlier neighbour of a.
 
+    EDGES has rows (rank, a, b, size), see ``orient``. ORDER selects one of them.
     FACES gets the edges ax and bx to the vertex x whose longer edge comes
     first, or -1 for an empty link. Every component without x adds a row
     (edge, edge to a, edge to b) of one of its vertices to OUT.
     """
-    e = tl.load(EDGES + tl.program_id(0))
-    row = EDGE + 4 * e.to(tl.int64)
-    b = tl.load(row + 1)
+    row = EDGES + 4 * tl.load(ORDER + tl.program_id(0))
+    e = tl.load(row)
+    b = tl.load(row + 2)
     lane = tl.arange(0, WIDTH)
     valid = lane < tl.load(row + 3)
-    at = tl.load(row + 2) + lane
+    at = tl.load(PTR + tl.load(row + 1)) + lane
     x = tl.load(NEAR + at, valid, -1)
-    to_a = tl.load(NEAR_RANK + at, valid, 2147483647)
-    to_b = _rank_to(NBR, RANK, tl.load(PTR + b), tl.load(PTR + b + 1), x, valid, steps)
+    to_a = tl.load(NEAR_RANK + at, valid, _NONE)
+    to_b = _rank(TABLE, SIDES, PTR, NBR, RANK, blocks, steps, b, x, valid, LOOKUP)
     member = valid & (to_b < e)
-    later = tl.where(member, tl.maximum(to_a, to_b), 2147483647)
+    later = tl.where(member, tl.maximum(to_a, to_b), _NONE)
     best = tl.min(later, 0)
-    some = best < 2147483647
+    some = best < _NONE
     root = member & (later == best)
     tl.store(FACES + 2 * e, tl.where(some, tl.sum(tl.where(root, to_a, 0), 0), -1))
     tl.store(FACES + 2 * e + 1, tl.where(some, tl.sum(tl.where(root, to_b, 0), 0), -1))
@@ -95,7 +284,7 @@ def link_components(
         todo = todo & ~here
         front = front & ~here
         y = tl.sum(tl.where(here, x, 0), 0)
-        rank = _rank_to(NBR, RANK, tl.load(PTR + y), tl.load(PTR + y + 1), x, todo, steps)
+        rank = _rank(TABLE, SIDES, PTR, NBR, RANK, blocks, steps, y, x, todo, LOOKUP)
         reached = todo & (rank < e)
         front = front | reached
         todo = todo & ~reached
@@ -124,7 +313,7 @@ def _row(GRAPH, RANKS, y, N, W, lane, on, e, EXACT: tl.constexpr):
     if EXACT:
         bit = tl.arange(0, 32)[None, :]
         x = 32 * lane[:, None] + bit
-        rank = tl.load(RANKS + y * N + x, on[:, None] & (x < N), 2147483647)
+        rank = tl.load(RANKS + y * N + x, on[:, None] & (x < N), _NONE)
         return tl.sum(tl.where(rank < e, 1 << bit, 0), 1)
     else:
         return tl.load(GRAPH + y * W + lane, on, 0)
@@ -132,7 +321,7 @@ def _row(GRAPH, RANKS, y, N, W, lane, on, e, EXACT: tl.constexpr):
 
 @triton.jit
 def connected_links(
-    EDGES, EDGE, GRAPH, BITS, RANKS, FACES, N, W, BACK,
+    EDGES, ENDS, GRAPH, BITS, RANKS, FACES, N, W, BACK,
     WORDS: tl.constexpr, TRIES: tl.constexpr, EXACT: tl.constexpr,
 ):
     """Prove that the link of an edge is connected, one edge per program.
@@ -148,8 +337,8 @@ def connected_links(
     """
     index = tl.program_id(0)
     e = tl.load(EDGES + index)
-    a = tl.load(EDGE + 4 * e.to(tl.int64))
-    b = tl.load(EDGE + 4 * e.to(tl.int64) + 1)
+    a = tl.load(ENDS + 2 * e.to(tl.int64))
+    b = tl.load(ENDS + 2 * e.to(tl.int64) + 1)
     lane = tl.arange(0, WORDS)
     on = lane < W
     size = N * W

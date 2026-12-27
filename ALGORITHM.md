@@ -112,7 +112,7 @@ added up over the tiles of its block, give the position of every entry in the li
 by index. Each list is then sorted by rank on its own, in the registers of one
 program with up to 4,096 lanes. If a point has more neighbours, one global sort
 replaces this. Neighbours in space are close in memory, so most
-accesses are local. For 9 million edges this takes 13 ms on an A40. Two global
+accesses are local. For 9 million edges this takes 10 ms on an A40. Two global
 sorts of the 18 million entries took 45 ms.
 
 ### Stage 2: Borůvka spanning forest and H0 pairs
@@ -158,7 +158,7 @@ enters at the same value as $ab$.
 
 1. **Empty link.** $ab$ joins two components or starts an H1 class.
 2. **First triangle.** Otherwise $ab$ is paired with $abx$ for one vertex $x$ of
-   the link. This pair has length zero. In every later boundary,
+   the link. Any vertex will do. This pair has length zero. In every later boundary,
    $\partial(abx)$ replaces $ab$ by the earlier edges $ax + xb$.
 3. **Same component.** If edge $xy$ is in the link, tetrahedron $abxy$ gives
    $\partial(aby) = \partial(abx) + \partial(axy) + \partial(bxy)$. The last two
@@ -172,13 +172,37 @@ Rule 3 is Theorem 4.1 of Koyama, Mémoli, Robins and Turner
 ASAph use it as well. It needs a total order of the edges, but no metric. Ties
 are broken by edge rank.
 
-**Searching the links.** One Triton program per edge finds the components. Its
-lanes hold the earlier neighbours of the end that has fewer of them, nearest
-first. Binary searches in sorted neighbour lists decide which lanes are joined
-to a given vertex. The search starts at the vertex $x$ whose longer edge to $a$
-or $b$ is shortest. It usually sees most of the link, so few steps are needed.
-Edges are grouped by list length, from 32 to 16,384 lanes, and follow the order of
-the tiles within a group.
+**Searching the links in lists.** One Triton program per edge finds the components.
+Its lanes hold the earlier neighbours of the end that has fewer of them, nearest
+first. The search starts at the vertex $x$ whose longer edge to $a$ or $b$ is
+shortest. It usually sees most of the link, so few steps are needed. Edges are
+grouped by list length, from 32 to 16,384 lanes, and follow the order of the tiles
+within a group.
+
+Each step looks up the ranks of the edges between one vertex and all lanes. The bits
+of the tiles serve as an index: a table names the tile of any two blocks, the tile
+has the neighbours of a point among 32 others as a mask, and counting the bits before
+the wanted one gives its position in the neighbour list. These three reads replace a
+binary search with up to eleven. For the ring of 11 atoms below, the kernels need 12
+instead of 20 ms on an A40. The table takes 1 GiB for 524,288 points. Beyond that,
+binary searches remain.
+
+**Searching the links from coordinates.** Lists are read again for every edge, although
+the edges at one point $a$ share most of what they need. With up to four coordinates
+and at least $2^{20}$ edges, one program per point handles 32 of its edges $ab$ at a
+time, together with 32 of its neighbours $x$. The coordinates of 32 neighbours serve
+all 1,024 combinations from registers:
+
+1. The first pass tests in float32 whether $x$ lies in the link of $ab$. If no $x$
+   does, the link is empty. Otherwise the member $y$ closest to the middle of $ab$ is
+   kept.
+2. The second pass tests whether $y$ is joined to all other members. If so, the link
+   is connected, and $aby$ is the first triangle.
+
+Comparisons within the rounding error (Section 8) count against a decision. The edges
+that are left go to the search in lists. For uniform points these are 3% in the
+plane and 17% in space. For 200,000 points in the unit square with 9 million edges,
+both together take 8 ms, and the search in lists alone 20 ms.
 
 **Dense graphs.** Without a cutoff, links have up to $n - 2$ vertices, but almost
 all are connected. For up to 32,768 points, rows of adjacency bits prove this
@@ -253,7 +277,11 @@ class it shows. All these guesses only choose the prefix. The result is always t
 the whole filtration.
 
 Larger or sparser graphs with more than 2 million edges and 128 per point have complete
-lists. They use the same rule to skip the links of later edges.
+lists. They use the same rule to skip the links of later edges. With up to four
+coordinates, one of the 32 nearest neighbours of $a$ almost always proves that a later
+edge $ab$ is not open. A longer prefix only costs its additional edges here, so it grows
+step by step if the sample gives no bound. For 200,000 points in the unit square with
+100 million edges, H0 and H1 take 0.2 s.
 
 If an edge has more than 16,384 earlier neighbours at both ends and no bit row
 settles its link, H1 falls back to Stage 4.
@@ -383,7 +411,7 @@ tied, also at the cutoff.
 | Edge enumeration | $O(n^2 d)$ | $O(n^2 d / B^2)$ for boxes, $O(B^2 d)$ per remaining tile | Far tiles are skipped, pairs that pass are computed again in float64 |
 | Neighbour lists | — | one float32 sort of $E$ lengths, then one sort per list | No global sort of $2E$ entries for degrees up to 4,096 |
 | H0 forest | $O(E \log E)$ serial | $O(\log n)$ edge-selection rounds plus contraction passes | Parallel component minima |
-| Links (H1) | implicit | one Triton program per edge, $O(\bar{d} \log \bar{d})$ or $O(n / 32)$ per step | No list of triangles |
+| Links (H1) | implicit | per edge, $O(\bar{d})$ lookups or $O(n / 32)$ words per step. Up to four coordinates: $O(\bar{d})$ float32 tests, 32 edges at once | No list of triangles |
 | Edge collapse (H1 + H2) | — | one Triton program per edge, about 64 blocks | GPU parallel |
 | Reduction | $O(E_{res} \cdot \bar{c})$ | births and critical triangles only (H1), giotto-ph on the collapsed graph (H1 + H2) | Fewer and shorter columns |
 
@@ -451,7 +479,8 @@ allocations. Pairs of boxes need another 8 bytes per $2^{20}$ pairs of points, w
 is 0.4 GB for 10 million points.
 
 The edge list and CSR adjacency require $O(n+E)$ storage. The neighbour lists
-of automatic H1 diagrams take about 100 bytes per edge while they are built. On
+of automatic H1 diagrams and the search of the links take about 100 bytes per edge,
+and the table of tiles 4 bytes per $32^2$ pairs of points, up to 1 GiB. On
 dense graphs of up to 32,768 points, a matrix of $n^2$ float32 lengths is used if it
 takes at most a quarter of the free memory, and then only the edges of the prefix
 count. The prefix is not bounded: if all lengths are equal, it is the whole graph.
@@ -646,6 +675,20 @@ Pairs that fail this test, lie at the cutoff, or have a sum outside
 $[2^{-60}, 2^{120}]$ are computed in float64. That is fewer than one in a thousand for
 random points in 4,096 dimensions. The proof needs every rounding as written, so these
 kernels are compiled without automatic fused operations.
+
+**Links from float32 coordinates.** Let $\ell = |ab|$, scaled so that no edge is
+longer than 1, and let $x$ and $y$ be at most $\ell$ away from $a$. Then
+
+$$\tfrac12 \left(\ell^2 - |x - y|^2\right) =
+(x - a) \cdot (y - a) - \tfrac12 |x - a|^2 - \tfrac12 |y - a|^2 + \tfrac12 \ell^2 .$$
+
+Every difference of coordinates has a relative error of at most $u$, so nothing is lost
+for points far from the origin. The computed right side is off by at most
+$(2.5 d + 9)\, u \ell^2$ to first order. A comparison counts as certain if it exceeds
+$(4 d + 32)\, u \ell^2$. Then $|x - y|$ and $\ell$ differ by more than
+$(1.5 d + 23)\, u \ell$, and their float32 lengths, each off by at most a factor
+$1 \pm u$, are ordered in the same way. Ties are never certain. Edges with
+$\ell^2 < 2^{-79}$, whose squares might underflow, go to the search in lists.
 
 ### Simplex ordering and matrix export
 

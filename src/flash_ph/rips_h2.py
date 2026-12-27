@@ -32,6 +32,8 @@ from flash_ph.rips_h1 import bit_rows, rank_matrix
 
 # Fewest edges times the degree by which a graph is too dense for lists.
 _BIT_WORK = 1 << 24
+# With that many edges, one of so many is searched first to size the output.
+_MANY, _SAMPLE = 1 << 20, 64
 
 
 def search(graph: Graph, ends: Tensor, limit: float, size: int) -> Search:
@@ -54,14 +56,20 @@ def search(graph: Graph, ends: Tensor, limit: float, size: int) -> Search:
         words = (graph.n + 31) // 32
         lanes = max(32, triton.next_power_of_2(words))
 
-        def launch(*out):
+        def launch(*out, step=1):
             for edges, index, bits in bit_rows(graph):
+                edges, index = edges[::step].contiguous(), index[::step].contiguous()
                 kernels.dense_forest[(len(edges),)](
                     edges, ends, index, bits, ranks, graph.ptr, graph.near,
                     faces, root, start, *out, graph.n, words,
                     WORDS=lanes, num_warps=max(1, lanes // 256))
 
-    tree = emit(launch, 3, ends.device, max(1 << 16, E + E // 8 if ranks is None else 3 * E))
+    room = E + E // 8 if ranks is None else 3 * E
+    if ranks is not None and E > _MANY:
+        count = torch.zeros(1, dtype=torch.int64, device=ends.device)
+        launch(ends.new_empty((1, 3)), count, 0, step=_SAMPLE)
+        room = int(1.1 * _SAMPLE * int(count))
+    tree = emit(launch, 3, ends.device, max(1 << 16, room))
     if len(tree) >= 1 << 31:
         raise MemoryError("Too many link edges for exact H2")
     edge, x, parent = tree.T

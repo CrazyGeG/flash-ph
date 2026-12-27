@@ -127,14 +127,46 @@ def _row(BITS, RANKS, y, n, words, size, lane, on, e):
 
 
 @triton.jit
-def _far_bit(words, lane, turn, WORDS: tl.constexpr):
-    """A set bit from words far apart in consecutive turns.
+def _far_bit(words, low, lane):
+    """The first set bit from word ``low`` on, or else the first of all, and whether there is one.
 
-    Consecutive points in spatial order often reach almost the same neighbours.
+    Consecutive points in spatial order often reach almost the same neighbours. So each turn of
+    a search starts far from the last point, see ``_beyond``.
     """
-    order = (lane + turn * (WORDS * 5 // 8 + 1)) % WORDS
-    here = lane == tl.argmin(tl.where(words != 0, order, WORDS), 0)
-    return _first_bit(tl.where(here, words, 0), lane)
+    far, some = _first_bit(tl.where(lane >= low, words, 0), lane)
+    near, found = _first_bit(words, lane)
+    return tl.where(some, far, near), found
+
+
+@triton.jit
+def _beyond(z, words):
+    """A word far from that of point z."""
+    low = (z >> 5) + words * 5 // 8
+    return tl.where(low < words, low, low - words)
+
+
+@triton.jit
+def _linked(OLD, x, may, words, lane, on, WORDS: tl.constexpr):
+    """Whether x has one component of neighbours, by edges of a matrix without later ones.
+
+    ``may`` has all points that may be its neighbours, and the matrix some that are. If edges
+    of the matrix lead from one of these to every other point of ``may``, through such sure
+    neighbours only, the exact neighbours are connected as well. Also returns that first one.
+    """
+    sure = may & tl.load(OLD + x * words + lane, on, 0)
+    first, some = _first_bit(sure, lane)
+    front = tl.where((lane == (first >> 5)) & some, 1 << (first & 31), 0)
+    rest = may & ~front
+    low = tl.zeros([], tl.int32)
+    live = some
+    while live:
+        z, more = _far_bit(front, low, lane)
+        row = tl.load(OLD + z * words + lane, on & more, 0)
+        front = (front | (rest & row & sure)) & ~tl.where(lane == (z >> 5), 1 << (z & 31), 0)
+        rest = rest & ~row
+        low = _beyond(z, words)
+        live = more & _any(rest)
+    return some & ~_any(rest), first
 
 
 @triton.jit
@@ -228,9 +260,14 @@ def dense_forest(
             near = tl.load(new + x * words + lane, on, 0)
             rest = seen & near & ~reach & ~tl.where(lane == (hub >> 5), 1 << (hub & 31), 0)
             same = _any(own & reach) & ~_any(rest)
+            # Or a few rows of the older matrix link all that may be its neighbours.
+            linked, y = _linked(old, x, seen & near, words, lane, on & ~same, WORDS)
+            hub = tl.where(linked, y, hub)
+            reach = tl.where(linked, tl.load(old + y * words + lane, on & linked, 0), reach)
+            same = same | linked
             # Otherwise its exact row decides, which stays empty here if not needed.
             rest = seen & _row(old, RANKS, x, n, words, size, lane, on & ~same, e)
-            y, joined = _far_bit(rest, lane, 0, WORDS)
+            y, joined = _first_bit(rest, lane)
             add = same | joined | ~fresh
             tried = tl.where(add, tried & ~near, tried | own)
             front = tl.where((lane == (y >> 5)) & joined, 1 << (y & 31), 0)
@@ -240,10 +277,11 @@ def dense_forest(
             # A single neighbour needs no row.
             reach = tl.where(joined, 0, reach)
             turn = 0
+            low = tl.zeros([], tl.int32)
             chords = tl.zeros([WORDS], tl.int32)
             live = _any(rest)
             while live:
-                z, reached = _far_bit(front, lane, turn, WORDS)
+                z, reached = _far_bit(front, low, lane)
                 other, _ = _first_bit(rest, lane)
                 z = tl.where(reached, z, other)
                 near = _row(old, RANKS, z, n, words, size, lane, on, e)
@@ -253,6 +291,7 @@ def dense_forest(
                 front = (front | (rest & near)) & ~gone
                 rest = rest & ~near & ~gone
                 live = _any(rest)
+                low = _beyond(z, words)
                 turn += 1
             live = _any(chords)
             while live:

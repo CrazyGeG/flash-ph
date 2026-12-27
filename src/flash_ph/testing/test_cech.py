@@ -47,7 +47,7 @@ def test_scale_and_cutoff():
 
 def test_rejects_invalid_arguments():
     x = torch.rand(4, 2)
-    for kwargs in ({"max_radius": -1}, {"max_radius": math.nan}, {"max_dim": 2}):
+    for kwargs in ({"max_radius": -1}, {"max_radius": math.nan}, {"max_dim": 3}):
         with pytest.raises(ValueError):
             cech_persistence(x, **kwargs)
     with pytest.raises(RuntimeError, match="requires CUDA"):

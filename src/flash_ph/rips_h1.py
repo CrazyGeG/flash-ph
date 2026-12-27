@@ -232,6 +232,12 @@ class Rips:
         return Search(faces, out, graph.length[out[:, 0]])
 
     @staticmethod
+    def tetrahedra(*args):
+        from flash_ph.rips_h2 import search
+
+        return search(*args)
+
+    @staticmethod
     def settle(late: Late, pairs: Tensor) -> Tensor:
         return pairs
 

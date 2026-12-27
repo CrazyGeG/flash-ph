@@ -1,0 +1,166 @@
+"""H2 of Rips and Čech filtrations on CUDA, by the same plan as ``h1.py``.
+
+1. A search per edge finds a parent for each triangle, the triangles without one,
+   which ``h1.py`` needs too, and some tetrahedra (``rips_h2.py``, ``cech_h2.py``).
+   Triangle pqx with parent y is paired with tetrahedron pqxy: in later boundaries, the
+   other three faces replace it. The boundaries of all tetrahedra are then sums of those
+   that the search returns and of older ones.
+2. The triangles without a parent that end no H1 class start an H2 class each. Every set
+   of them comes from just one cycle, so the boundaries of the tetrahedra, restricted
+   to these births, give the pairs.
+3. Without a cutoff the graph grows until no H2 class is left and no later triangle can
+   end an H1 class or start an H2 class.
+
+ALGORITHM.md has the proofs.
+"""
+from __future__ import annotations
+
+from typing import NamedTuple
+
+import torch
+from torch import Tensor
+
+from flash_ph import h1
+from flash_ph._h1_pairs import LOW, cancel_pairs, killing_triangles
+from flash_ph.edges import pair_squares
+from flash_ph.graph import Graph, build
+from flash_ph.kernels import h2 as kernels
+from flash_ph.late import Late
+
+# Initial space per column for pending triangles and output entries.
+_STACK = 128
+# Fewest tetrahedra in the first part of the second reduction.
+_FIRST = 512
+# A graph takes about this many times longer than for H1. The search for later triangles may
+# take as long as the next graph.
+_SEARCH = 16
+# Largest number of pairs for each edge of the graph if all of them are searched at once.
+_WHOLE = 32
+
+
+class Search(NamedTuple):
+    """Result for the edges of a graph, with ``h1.Search`` as ``edges``.
+
+    ``root`` is the parent of the triangles on an edge that have no row in ``tree``, or
+    -1. ``start`` has the first row of each edge and their number. A row is an edge, the
+    third point of a triangle and its parent, or the complement of its number in
+    ``edges.triangles``. ``cells`` are tetrahedra, as an edge and two points, with
+    ascending values.
+    """
+    edges: h1.Search
+    root: Tensor
+    start: Tensor
+    tree: Tensor
+    cells: Tensor
+    value: Tensor
+
+
+def number(graph: Graph, ends: Tensor, tree: Tensor, at: Tensor, value) -> tuple[Tensor, Tensor]:
+    """Number the triangles without a parent, which are rows ``at`` of ``tree``.
+
+    Returns their edges and values, ascending. ``value`` computes them from three lengths.
+    """
+    edge, x, parent = tree.T
+    at = at[(edge[at].long() << 32 | x[at]).argsort()]
+    e, v = edge[at], x[at]
+    p, q = ends[e].T.contiguous()
+    triangles = torch.stack((e, graph.ranks(p, v), graph.ranks(q, v)), 1)
+    size, order = value(*graph.length[triangles.T]).sort(stable=True)
+    parent[at[order]] = ~torch.arange(len(at), device=ends.device, dtype=torch.int32)
+    return triangles[order], size
+
+
+def _flow(graph: Graph, ends: Tensor, search: Search, cells: Tensor) -> Tensor:
+    """Boundaries of tetrahedra as keys ``column << 32 | triangle``, without parents.
+
+    If any column runs out of space, repeat with twice the stack.
+    """
+    size, begin = max(4, _STACK), 0
+    done = [ends.new_empty(0, dtype=torch.long)]
+    while begin < len(cells):
+        part = cells[begin:begin + max(1, h1._MAX_ENTRIES // size)]
+        stack = ends.new_zeros((len(part), size), dtype=torch.long)
+        lost = ends.new_zeros(1)
+        kernels.flow[(len(part),)](
+            part, ends, search.root, search.start, search.tree, *graph.lookup(), stack, size,
+            lost, LOOKUP=len(graph.table) > 0, num_warps=1)
+        if lost > 1:
+            raise RuntimeError("H2 gradient is inconsistent, please report this input")
+        if lost:
+            size *= 2
+            if size >= 1 << 31:
+                raise MemoryError("Too many entries in one H2 boundary")
+        else:
+            done.append((begin << 32) + cancel_pairs(~stack[stack < 0]))
+            begin += len(part)
+    return torch.cat(done)
+
+
+def _reduce(graph: Graph, limit: float, late: Late, tail: Tensor, later: Tensor):
+    """Merge values and bars of a graph, with the later critical edges for H0 and H1."""
+    E = len(graph.length)
+    ends = graph.ends(slice(E))
+    search = late.kind.tetrahedra(graph, ends, limit, E + len(tail) + 1)
+    pairs = h1.pair_edges(graph, tail, later, search.edges)
+    first = h1.intervals(pairs.birth, pairs.killer, pairs.value)
+
+    starts = torch.ones_like(search.edges.value, dtype=torch.bool)
+    starts[pairs.killer[pairs.killer >= 0]] = False
+    births = starts.nonzero()[:, 0]
+    killer = torch.full_like(births, -1)
+    parts, done, more = [], 0, _FIRST + 2 * len(births)
+    # The first tetrahedra often end all classes, and later ones may have long boundaries.
+    while done < len(search.cells) and (killer < 0).any():
+        boundary = _flow(graph, ends, search, search.cells[done:done + more])
+        parts.append((done << 32) + boundary[starts[boundary & LOW]])
+        done, more = min(len(search.cells), done + more), 4 * more
+        killer = killing_triangles(births, torch.cat(parts), len(starts), done)
+    return pairs.merges, first, h1.intervals(search.edges.value[births], killer, search.value)
+
+
+def _settled(late: Late, graph: Graph, limit: float) -> bool:
+    """Prove that no triangle from the limit on can end an H1 or start an H2 class."""
+    kind, n, E = late.kind, late.n, len(graph.length)
+    pairs = n * (n - 1) // 2
+    few = kind.lune and pairs <= min(h1._LARGE, _WHOLE * E)
+    most = pairs if few else _SEARCH * h1.blocks_for(4 * E, n)
+    found = h1._beyond(graph, limit, late, most, kind.critical_triangles)
+    if found is not None or not few:
+        return found is not None and not len(found[1])
+    # On closed surfaces, the links of long pairs are wide and have no centre. Then the search
+    # for H1 in a graph of all pairs is faster, with rows of bits. Later edges must have the
+    # order in which the critical ones were found, by float64 squares. It differs for equal ones.
+    whole = build(h1._tiles(late.points, late.cutoff), late.points,
+                  lambda i, j: pair_squares(late.points, i, j, late.cutoff))
+    later, length = whole.length[E:], kind.value(whole.length)
+    if (later[1:] == later[:-1]).any() or length[-1:].isinf().any():
+        return False
+    whole = whole._replace(length=length)
+    triangles = kind.search(whole, late.cutoff, len(length) + 1).triangles
+    return not (triangles[:, 0] >= E).any()
+
+
+def h0_h1_h2(late: Late) -> tuple[Tensor, Tensor, Tensor]:
+    """Values at which components merge, ascending, and the unsorted H1 and H2 bars.
+
+    Beside the rules for ``h1.py``, ``late.kind`` has a search ``tetrahedra``.
+    """
+    kind, points, cutoff = late.kind, late.points, late.cutoff
+    if not kind.lune and late.d < 3:
+        # A union of balls in the plane has no H2.
+        merges, first = h1.h0_h1(late)
+        return merges, first, first[:0]
+    limit, tail, square, lengths, graph = h1._first_limit(late)
+    while True:
+        graph = graph or h1._graph(kind, points, limit)
+        result = _reduce(graph, limit, late, tail, kind.value(square))
+        alive = result[2][result[2][:, 1].isinf(), 0]
+        if limit == cutoff or not len(alive) and _settled(late, graph, limit):
+            return result
+        more = lengths.quantile(4 * len(graph.length))
+        if len(alive) and kind.square(float(alive.max())) < limit / 4:
+            # A sample may tell when classes die that started long ago.
+            more = max(more, h1.last_death(kind, points, cutoff, h0_h1_h2))
+        limit, graph = min(more, cutoff) if more > limit else cutoff, None
+        keep = square >= limit
+        tail, square = tail[keep], square[keep]

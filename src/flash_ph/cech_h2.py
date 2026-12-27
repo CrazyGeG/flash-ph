@@ -1,0 +1,137 @@
+"""Čech H2 on CUDA, by empty minimum enclosing balls.
+
+All simplices with the same ball enter together. If a point lies inside the ball,
+adding or removing it pairs them all, even if several of them support the ball (Bauer
+and Edelsbrunner, arXiv:1312.1231, and Bjerkevik et al., arXiv:2612.07128, treat points
+in general position). So only tetrahedra around their centre without inner points are needed.
+
+Each edge pq has an inner point m, if there is one, as the parent of all clearly obtuse
+triangles on it. Triangle pqm drops out with pq, and pqx becomes pxm + qxm. Other triangles
+get their own inner point s, so pqx becomes pqs + pxs + qxs, or they have no parent.
+A tetrahedron is found from its longest edge and a third point, whose triangle may
+have a parent. ALGORITHM.md has the proofs and the margins for rounding.
+"""
+from __future__ import annotations
+
+from itertools import combinations
+import math
+
+import torch
+from torch import Tensor
+import triton
+
+from flash_ph import h1
+from flash_ph.cech import _ball_values, margin
+from flash_ph.graph import Graph
+from flash_ph.h2 import Search, number
+from flash_ph.kernels import cech_h2 as kernels
+from flash_ph.late import emit
+
+
+def _at_cut(points) -> float:
+    """Resolve a possible tie at the strict cutoff with integer products.
+
+    Scale the float32 coordinates to integers. Clear denominators in
+    the two perpendicular equations of ``kernels.grow``. A non-interior
+    maximum needs just the largest face, taken by the caller.
+    """
+    corners = [[int(x * 2 ** 149) for x in p] for p in points]
+    L, a, r, b, s, t = (sum((x - y) ** 2 for x, y in zip(p, q))
+                         for p, q in combinations(corners, 2))
+    g, j, u, v = a + b - L, r + s - L, a - b, r - s
+    f, k = L * (L + 2 * g) - u * u, L * (L + 2 * j) - v * v
+    c = L * (L + g + j - 2 * t) - u * v
+    D, A, B = f * k - c * c, g * k - j * c, j * f - g * c
+    if min(A, B) <= 0 or L * (A + B) + abs(u * A + v * B) >= D:
+        return 0.0
+    return L * (D + g * A + j * B) / (D << 298)
+
+
+def search(graph: Graph, ends: Tensor, limit: float, size: int) -> Search:
+    """Parents of all triangles, and the tetrahedra with an empty ball."""
+    E, d = len(graph.length), graph.points.shape[1]
+    faces = ends.new_empty((size, 2))
+    root = ends.new_empty(E)
+    start = ends.new_zeros((E, 2))
+    bounds = graph.length.new_tensor([limit, margin(d)])
+    span = ends.new_empty((E, 2))
+    points = graph.points.contiguous()
+    lists = graph.length, *graph.lookup(), bounds
+    args = graph.near, graph.near_rank, points, *lists, faces, root, start, span, E
+    dense = E > 24 * graph.n
+    if dense:
+        # Start at the end with fewer earlier neighbours. The probe marks
+        # settled edges with -1 and gives a safe scan width for the rest.
+        rows = graph.rows(graph.place[:E])
+        kernels.bases[(E,)](
+            None, rows, *args, None, None, 0, SPACE=False, PROBE=True, WIDTH=32 if d == 3 else 64,
+            num_warps=1, LOOKUP=len(graph.table) > 0, enable_fp_fusion=False)
+        rows = rows[rows[:, 3] >= 0]
+    else:
+        # Start at the end with fewer neighbours, later ones included.
+        rank = torch.arange(E, dtype=torch.int32, device=ends.device)
+        degree = graph.ptr.diff()[ends]
+        swap = degree[:, :1] > degree[:, 1:]
+        rows = torch.column_stack((
+            rank, torch.where(swap, ends.flip(1), ends), degree.min(dim=1).values))
+    launches = list(graph.by_width(rows))
+
+    def bases(*out):
+        for order, options in launches:
+            kernels.bases[(len(order),)](
+                order, rows, *args, *out, PROBE=False, SPACE=d == 3, enable_fp_fusion=False,
+                **options)
+
+    # Initial space only. In higher dimensions more neighbours survive.
+    reserve = (12 if dense and d > 3 else 4) * len(rows)
+    members = emit(bases, 4, ends.device, max(1 << 16, min(1 << 24, reserve)))
+    if len(members) >= 1 << 31:
+        raise MemoryError("Too many common neighbours for exact Čech H2")
+    at = (members[:, 0] >= 0).nonzero()[:, 0]
+    tree = ends.new_empty((len(at), 3))
+    rows = members[at]
+    rows[:, 3] = span[rows[:, 0], 1].clamp_max(1024)
+    launches = list(graph.by_width(rows))
+
+    def grow(*out):
+        for order, options in launches:
+            kernels.grow[(len(order),)](
+                order, at, members, span, start, tree, root, ends, points, d,
+                *lists, E, *out, enable_fp_fusion=False, **options)
+
+    tetra = emit(grow, 3, ends.device, max(1 << 16, len(tree)))
+    whole = tetra[:, 2] < 0
+    if whole.any():
+        # All common neighbours of the corners. Tetrahedra that are not needed change nothing.
+        e, x, _ = tetra[whole].T
+        p, q = ends[e].T
+        size = graph.ptr[p + 1] - graph.ptr[p]
+        row = torch.repeat_interleave(size)
+        lane = torch.arange(len(row), device=row.device) - (size.cumsum(0) - size)[row]
+        y = graph.vertex[graph.ptr[p][row] + lane]
+        joined = torch.stack([graph.ranks(v[row], y) for v in (p, q, x)]).amin(0) >= 0
+        more = torch.stack((e[row], x[row], y), 1)[joined]
+        tetra = torch.cat((tetra[~whole], more))
+    at = (tree[:, 2] < 0).nonzero()[:, 0]
+    first = h1.Search(faces, *number(graph, ends, tree, at, _ball_values))
+
+    values = graph.length.new_empty(len(tetra))
+    if len(tetra):
+        face = torch.empty_like(values)
+        kernels.values[(triton.cdiv(len(tetra), 128),)](
+            tetra, ends, graph.length, *graph.lookup(), values, face, len(tetra), WIDTH=128,
+            LOOKUP=len(graph.table) > 0, enable_fp_fusion=False)
+        if limit < math.inf:
+            near = ((face < limit) & ((values - limit).abs() <= 1e-12 * limit)).nonzero()[:, 0]
+            if len(near):
+                corners = torch.cat((ends[tetra[near, 0]], tetra[near, 1:]), 1)
+                exact = values.new_tensor([_at_cut(x) for x in graph.points[corners].tolist()])
+                values[near] = torch.maximum(face[near], exact)
+    keep = (values < limit).nonzero()[:, 0]
+    if len(keep) >= 1 << 31:
+        raise MemoryError("Too many tetrahedra for exact Čech H2")
+    # Tie order by edge and the other two points, independent of atomic additions.
+    keep = keep[(tetra[keep, 1].long() << 32 | tetra[keep, 2]).argsort()]
+    keep = keep[tetra[keep, 0].argsort(stable=True)]
+    value, order = values[keep].sort(stable=True)
+    return Search(first, root, start, tree, tetra[keep[order]], value)

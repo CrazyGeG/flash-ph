@@ -1,0 +1,275 @@
+"""Forests of the links of edges, for ``rips_h2.py``."""
+from __future__ import annotations
+
+import triton
+import triton.language as tl
+
+from triton.language.extra.cuda.libdevice import popc
+
+from flash_ph.kernels.critical import _NONE, _any, _first_bit, _rank
+from flash_ph.kernels.late import least
+
+
+@triton.jit
+def _pick(lane, first, second, WIDTH: tl.constexpr):
+    """Pick a lane from first if possible, else second. Return it and which set won."""
+    # Visit every 32nd point first. Consecutive points in spatial order
+    # often reach almost the same neighbours.
+    priority = (lane % 32) * (WIDTH // 32) + lane // 32
+    i = tl.min(tl.where(first, priority, tl.where(second, WIDTH + priority, 2 * WIDTH)), 0)
+    return (i % (WIDTH // 32)) * 32 + (i // (WIDTH // 32)) % 32, i < WIDTH
+
+
+@triton.jit
+def link_forest(
+    ORDER, ROWS, NEAR, NEAR_RANK, LENGTH, TABLE, SIDES, PTR, NBR, RANK, blocks, steps,
+    FACES, ROOT, START, OUT, COUNT, capacity, WIDTH: tl.constexpr, LOOKUP: tl.constexpr,
+):
+    """One edge pq per program. Grow a forest of its link from the first root.
+
+    FACES gets the two edges to that root, or -1 for an empty link. Neighbours of
+    the root have it as parent. START gives the first row and count of exceptions
+    in OUT, (edge, vertex, parent), with further roots their own parents. A row
+    (~edge, x, y) is a chord. The fundamental cycles of the chords span link H1.
+    """
+    lane = tl.arange(0, WIDTH)
+    row = ROWS + 4 * tl.load(ORDER + tl.program_id(0))
+    e = tl.load(row)
+    q = tl.load(row + 2)
+    on = lane < tl.load(row + 3)
+    start = tl.load(PTR + tl.load(row + 1))
+    v = tl.load(NEAR + start + lane, on, 0)
+    pv = tl.load(NEAR_RANK + start + lane, on, 0)
+    qv = _rank(TABLE, SIDES, PTR, NBR, RANK, blocks, steps, q, v, on, LOOKUP)
+    member = on & (qv < e)
+
+    # Near the midpoint is a guess only. All membership tests use ranks.
+    a = tl.load(LENGTH + pv, member, 0.)
+    b = tl.load(LENGTH + qv, member, 0.)
+    pick, some, _ = least(a * a + b * b, lane, member, member)
+    pick = tl.where(some, pick, 0)
+    root = tl.load(NEAR + start + pick, some, -1)
+    tl.store(ROOT + e, root)
+    tl.store(FACES + 2 * e, tl.max(tl.where(member & (lane == pick), pv, -1), 0))
+    tl.store(FACES + 2 * e + 1, tl.max(tl.where(member & (lane == pick), qv, -1), 0))
+    edge = _rank(TABLE, SIDES, PTR, NBR, RANK, blocks, steps,
+                 tl.maximum(root, 0), v, member, LOOKUP) < e
+    seen = member & ((lane == pick) | edge)
+    todo = member & ~seen
+    count = tl.sum(todo.to(tl.int32), 0)
+    if count > 0:
+        slot = tl.atomic_add(COUNT, count.to(tl.int64))
+        tl.store(START + 2 * e, slot)
+        tl.store(START + 2 * e + 1, count)
+        tried = tl.zeros([WIDTH], tl.int1)
+        left = count
+        while left > 0:
+            # Tried vertices have no neighbour in the forest. Inserting one
+            # of their neighbours makes them eligible again.
+            i, fresh = _pick(lane, todo & ~tried, todo, WIDTH)
+            x = tl.load(NEAR + start + i)
+            joined = _rank(TABLE, SIDES, PTR, NBR, RANK, blocks, steps, x, v, member, LOOKUP) < e
+            rest = seen & joined
+            at = tl.min(tl.where(rest, lane, WIDTH), 0)
+            add = (at < WIDTH) | ~fresh
+            tried = tl.where(add, tried & ~joined, tried | (lane == i))
+
+            # One edge per component of the attachment. Along a path each
+            # omitted edge is a sum of the retained edge and older edges,
+            # modulo the boundaries of triangles on x.
+            parent = tl.load(NEAR + start + at, at < WIDTH, x)
+            front = lane == at
+            rest = rest & ~front
+            live = tl.max(rest.to(tl.int32), 0) > 0
+            while live:
+                j, reached = _pick(lane, front, rest, WIDTH)
+                y = tl.load(NEAR + start + j)
+                if ~reached:
+                    chord = tl.atomic_add(COUNT, tl.full([], 1, tl.int64))
+                    if chord < capacity:
+                        tl.store(OUT + 3 * chord, ~e)
+                        tl.store(OUT + 3 * chord + 1, x)
+                        tl.store(OUT + 3 * chord + 2, y)
+                near = _rank(TABLE, SIDES, PTR, NBR, RANK, blocks, steps, y, v, rest, LOOKUP) < e
+                front = (front | (rest & near)) & (lane != j)
+                rest = rest & ~front & (lane != j)
+                live = tl.max(rest.to(tl.int32), 0) > 0
+            if add & (slot < capacity):
+                tl.store(OUT + 3 * slot, e)
+                tl.store(OUT + 3 * slot + 1, x)
+                tl.store(OUT + 3 * slot + 2, parent)
+            slot += add.to(tl.int64)
+            left -= add.to(tl.int32)
+            seen = seen | ((lane == i) & add)
+            todo = todo & ~seen
+
+
+@triton.jit
+def _row(BITS, RANKS, y, n, words, size, lane, on, e):
+    """Neighbours of y by edges before e, as bits.
+
+    BITS has the adjacency matrices of a graph with only such edges, and of one with all of
+    them. The ranks decide where these differ.
+    """
+    row = tl.load(BITS + y * words + lane, on, 0)
+    more = tl.load(BITS + size + y * words + lane, on, 0) & ~row
+    live = _any(more)
+    while live:
+        last = more & -more
+        # The exponent of a power of two is its bit number, also for the sign bit.
+        power = last.to(tl.float32).to(tl.int32, bitcast=True)
+        x = 32 * lane + ((power >> 23) & 255) - 127
+        rank = tl.load(RANKS + y * n + x, more != 0, _NONE)
+        row = row | tl.where(rank < e, last, 0)
+        more = more & (more - 1)
+        live = _any(more)
+    return row
+
+
+@triton.jit
+def _far_bit(words, lane, turn, WORDS: tl.constexpr):
+    """A set bit from words far apart in consecutive turns.
+
+    Consecutive points in spatial order often reach almost the same neighbours.
+    """
+    order = (lane + turn * (WORDS * 5 // 8 + 1)) % WORDS
+    here = lane == tl.argmin(tl.where(words != 0, order, WORDS), 0)
+    return _first_bit(tl.where(here, words, 0), lane)
+
+
+@triton.jit
+def _missed(BITS, RANKS, x, member, n, words, size, lane, on, e):
+    """Which members of the link are neither x nor joined to it, and their number."""
+    near = _row(BITS, RANKS, x, n, words, size, lane, on, e)
+    near = near | tl.where(lane == (x >> 5), 1 << (x & 31), 0)
+    missed = member & ~near
+    return missed, tl.sum(popc(missed), 0)
+
+
+@triton.jit
+def _between(BITS, k, p, q, words, size, lane, on):
+    """A common neighbour of p and q in matrix k, and whether there is one."""
+    row = BITS + k * size + lane
+    return _first_bit(tl.load(row + p * words, on, 0) & tl.load(row + q * words, on, 0), lane)
+
+
+@triton.jit
+def dense_forest(
+    EDGES, ENDS, GRAPH, BITS, RANKS, PTR, NEAR, FACES, ROOT, START, OUT, COUNT, capacity,
+    n, words, WORDS: tl.constexpr,
+):
+    """``link_forest`` for dense graphs, with rows of bits.
+
+    BITS[k] is the adjacency matrix of a graph without edge pq and the later ones, and
+    BITS[k + 1] that of one with all earlier edges.
+    """
+    index = tl.program_id(0)
+    e = tl.load(EDGES + index)
+    p = tl.load(ENDS + 2 * e.to(tl.int64))
+    q = tl.load(ENDS + 2 * e.to(tl.int64) + 1)
+    lane = tl.arange(0, WORDS)
+    on = lane < words
+    size = n * words
+    k = tl.load(GRAPH + index)
+    old = BITS + k * size
+    new = old + size
+    # The first matrix with a common neighbour has one near the middle.
+    low, high = tl.zeros([], tl.int32), k
+    while low < high:
+        middle = (low + high) // 2
+        _, some = _between(BITS, middle, p, q, words, size, lane, on)
+        high = tl.where(some, middle, high)
+        low = tl.where(some, low, middle + 1)
+    root, some = _between(BITS, high, p, q, words, size, lane, on)
+    # Often it sees the whole link by edges in the older matrix.
+    member = tl.load(new + p * words + lane, on, 0) & tl.load(new + q * words + lane, on, 0)
+    todo = member & ~tl.load(old + root * words + lane, on, 0)
+    todo = todo & ~tl.where(lane == (root >> 5), 1 << (root & 31), 0)
+    left = tl.zeros([], tl.int32)
+    if ~some | _any(todo):
+        member = _row(old, RANKS, p, n, words, size, lane, on, e)
+        member = member & _row(old, RANKS, q, n, words, size, lane, on, e)
+        other, any_ = _first_bit(member, lane)
+        root = tl.where(some, root, other)
+        some = any_
+        todo, left = _missed(old, RANKS, root, member, n, words, size, lane, on & some, e)
+        for end in tl.static_range(2):
+            # On spheres the points near either end often see more of the link.
+            if left > 0:
+                a = p if end == 0 else q
+                place = tl.load(PTR + a) + lane
+                v = tl.load(NEAR + place, place < tl.load(PTR + a + 1), 0)
+                near = (tl.load(RANKS + p * n + v) < e) & (tl.load(RANKS + q * n + v) < e)
+                x = tl.max(tl.where(lane == tl.argmax(near.to(tl.int32), 0), v, 0), 0)
+                rest, count = _missed(old, RANKS, x, member, n, words, size, lane, on, e)
+                better = (count < left) & (tl.max(near.to(tl.int32), 0) > 0)
+                root = tl.where(better, x, root)
+                todo = tl.where(better, rest, todo)
+                left = tl.where(better, count, left)
+    tl.store(ROOT + e, tl.where(some, root, -1))
+    tl.store(FACES + 2 * e, tl.where(some, tl.load(RANKS + p * n + root), -1))
+    tl.store(FACES + 2 * e + 1, tl.where(some, tl.load(RANKS + q * n + root), -1))
+    seen = member & ~todo
+    if left > 0:
+        slot = tl.atomic_add(COUNT, left.to(tl.int64))
+        tl.store(START + 2 * e, slot)
+        tl.store(START + 2 * e + 1, left)
+        tried = tl.zeros([WORDS], tl.int32)
+        # The last parent and its neighbours.
+        hub = root
+        reach = tl.zeros([WORDS], tl.int32)
+        while left > 0:
+            # As in ``link_forest``. Tried points have no neighbour in the forest yet.
+            x, fresh = _first_bit(todo & ~tried, lane)
+            other, _ = _first_bit(todo, lane)
+            x = tl.where(fresh, x, other)
+            own = tl.where(lane == (x >> 5), 1 << (x & 31), 0)
+            # Often a point joins the last parent and all its other neighbours do as well.
+            near = tl.load(new + x * words + lane, on, 0)
+            rest = seen & near & ~reach & ~tl.where(lane == (hub >> 5), 1 << (hub & 31), 0)
+            same = _any(own & reach) & ~_any(rest)
+            # Otherwise its exact row decides, which stays empty here if not needed.
+            rest = seen & _row(old, RANKS, x, n, words, size, lane, on & ~same, e)
+            y, joined = _far_bit(rest, lane, 0, WORDS)
+            add = same | joined | ~fresh
+            tried = tl.where(add, tried & ~near, tried | own)
+            front = tl.where((lane == (y >> 5)) & joined, 1 << (y & 31), 0)
+            rest = rest & ~front
+            hub = tl.where(joined, y, hub)
+            y = tl.where(same | joined, hub, x)
+            # A single neighbour needs no row.
+            reach = tl.where(joined, 0, reach)
+            turn = 0
+            chords = tl.zeros([WORDS], tl.int32)
+            live = _any(rest)
+            while live:
+                z, reached = _far_bit(front, lane, turn, WORDS)
+                other, _ = _first_bit(rest, lane)
+                z = tl.where(reached, z, other)
+                near = _row(old, RANKS, z, n, words, size, lane, on, e)
+                reach = tl.where(turn == 0, near, reach)
+                gone = tl.where(lane == (z >> 5), 1 << (z & 31), 0)
+                chords = tl.where(reached, chords, chords | gone)
+                front = (front | (rest & near)) & ~gone
+                rest = rest & ~near & ~gone
+                live = _any(rest)
+                turn += 1
+            live = _any(chords)
+            while live:
+                z, _ = _first_bit(chords, lane)
+                chord = tl.atomic_add(COUNT, tl.full([], 1, tl.int64))
+                fits = chord < capacity
+                tl.store(OUT + 3 * chord, ~e, fits)
+                tl.store(OUT + 3 * chord + 1, x, fits)
+                tl.store(OUT + 3 * chord + 2, z, fits)
+                chords = chords & ~tl.where(lane == (z >> 5), 1 << (z & 31), 0)
+                live = _any(chords)
+            if add:
+                if slot < capacity:
+                    tl.store(OUT + 3 * slot, e)
+                    tl.store(OUT + 3 * slot + 1, x)
+                    tl.store(OUT + 3 * slot + 2, y)
+            slot += add.to(tl.int64)
+            left -= add.to(tl.int32)
+            seen = tl.where(add, seen | own, seen)
+            todo = todo & ~seen

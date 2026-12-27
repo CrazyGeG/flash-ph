@@ -15,8 +15,6 @@ from flash_ph.kernels.tiles import lower_bound
 _NONE = tl.constexpr(2 ** 31 - 1)
 # The bits of infinity in float32.
 _INFINITE = tl.constexpr(0x7F800000)
-# Half the square of a length below which products of coordinates may underflow.
-_SHORT = tl.constexpr(2.0 ** -80)
 
 
 @triton.jit
@@ -100,7 +98,7 @@ def _products(X, a, x, on, b, y, use, n, d):
 
 @triton.jit
 def nearby_members(
-    X, NEAR, NEAR_RANK, PTR, steps, LEFT, COUNT, CAPACITY, n, d, begin, end, margin,
+    X, NEAR, NEAR_RANK, PTR, steps, LEFT, COUNT, CAPACITY, n, d, begin, end, margin, short,
 ):
     """List the edges whose link has no certain member among the nearest points.
 
@@ -109,8 +107,9 @@ def nearby_members(
     """
     a = tl.program_id(0)
     lane = tl.arange(0, 32)
-    start = tl.load(PTR + a)
-    stop = tl.load(PTR + a + 1)
+    # Positions next to the end of the longest lists exceed int32 by a few lanes.
+    start = tl.load(PTR + a).to(tl.int64)
+    stop = tl.load(PTR + a + 1).to(tl.int64)
     on = start + lane < stop
     x = tl.load(NEAR + start + lane, on, 0)
     to_a = tl.load(NEAR_RANK + start + lane, on, _NONE)
@@ -123,7 +122,7 @@ def nearby_members(
         half = _squares(X, a, b, mine, n, d)
         with_b, _, own = _products(X, a, x, on, b, b, mine, n, d)
         member = (to_a[:, None] < e[None, :]) & (with_b - own > (half * margin)[None, :])
-        closed = (tl.max(member.to(tl.int32), 0) > 0) & (half >= _SHORT)
+        closed = (tl.max(member.to(tl.int32), 0) > 0) & (half >= short)
         left = mine & ~closed
         one = left.to(tl.int64)
         found = tl.sum(one, 0)
@@ -136,7 +135,7 @@ def nearby_members(
 @triton.jit
 def central_links(
     X, NEAR, NEAR_RANK, TABLE, SIDES, PTR, NBR, RANK, blocks, steps,
-    FACES, LEFT, COUNT, CAPACITY, n, d, begin, end, margin,
+    FACES, LEFT, COUNT, CAPACITY, n, d, begin, end, margin, short,
     BY_RANK: tl.constexpr, LOOKUP: tl.constexpr,
 ):
     """Settle most links from coordinates, one point a per program.
@@ -146,14 +145,15 @@ def central_links(
     follow each other in the list by index, those of few ranks in the other one.
 
     A float32 comparison is certain if it is off by more than ``margin`` times
-    |ab|^2 / 2. A link without a possible member is empty. If one certain member,
+    |ab|^2 / 2. Edges with |ab|^2 / 2 below ``short`` are left open. A link without a possible member is empty. If one certain member,
     the closest to the middle of ab, is certainly joined to all other possible
     ones, the link is connected. FACES gets its edges to a and b, or -1.
     Other edges go to LEFT as rows (rank, a, b, size), like those of ``orient``.
     """
     a = tl.program_id(0)
-    start = tl.load(PTR + a)
-    stop = tl.load(PTR + a + 1)
+    # Positions next to the end of the longest lists exceed int32 by a few lanes.
+    start = tl.load(PTR + a).to(tl.int64)
+    stop = tl.load(PTR + a + 1).to(tl.int64)
     lane = tl.arange(0, 32)
     if BY_RANK:
         at = lower_bound(NEAR_RANK, start, stop, begin, steps)
@@ -175,7 +175,7 @@ def central_links(
             half = _squares(X, a, b, mine, n, d)
             slack = half * margin
             closest = tl.full([32], _INFINITE, tl.int32)
-            pick = tl.zeros([32], tl.int32)
+            pick = tl.zeros([32], tl.int64)
             some = tl.zeros([32], tl.int1)
             c = start
             more = c < stop
@@ -216,7 +216,7 @@ def central_links(
                 more = c < stop
                 if more:
                     more = tl.load(NEAR_RANK + c) < last
-            left = mine & ((half < _SHORT) | (some & (~root | apart)))
+            left = mine & ((half < short) | (some & (~root | apart)))
             done = mine & root & ~left
             face = tl.where(done, tl.load(NEAR_RANK + pick, done, 0), -1)
             other = _rank(TABLE, SIDES, PTR, NBR, RANK, blocks, steps, b, y, done, LOOKUP)
@@ -229,6 +229,7 @@ def central_links(
                 slot = tl.atomic_add(COUNT, found) + tl.cumsum(one, 0) - 1
                 size = lower_bound(NEAR_RANK, tl.where(left, start, 0),
                                    tl.where(left, stop, 0), e, steps) - start
+                size = size.to(tl.int32)
                 left = left & (slot < CAPACITY)
                 tl.store(LEFT + 4 * slot, e, left)
                 tl.store(LEFT + 4 * slot + 1, a, left)

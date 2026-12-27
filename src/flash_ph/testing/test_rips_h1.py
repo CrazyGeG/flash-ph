@@ -139,6 +139,8 @@ def test_neighbour_lists(monkeypatch, kind, n, r, rows):
         earlier = [sum(k < e for k in near_rank[ptr[v]:ptr[v + 1]]) for v in (a, b)]
         assert size == earlier[0] <= earlier[1]
     assert g.degree == max(np.diff(ptr))
+    some = torch.arange(total, device="cuda")[::3]
+    assert torch.equal(g.rows(some), g.rows(torch.arange(total, device="cuda"))[::3])
 
 
 @pytest.mark.parametrize("table", [True, False])
@@ -196,6 +198,42 @@ def test_coordinates_only_settle_clear_links(monkeypatch, kind, n, r, table):
         assert sum(e in left for e, parts in enumerate(links[:end]) if not parts) <= 2
     faces, triangles = _search(f)
     _check_links(f, faces, triangles, nearest=False)
+
+
+# Lengths of one or two units of 2**-149 are stored with one digit.
+TINY = [
+    ([(0, 0), (1, 2), (0, 1), (1, 1)], 2 ** 31),
+    ([(0, 0), (0, 1), (2, 2), (2, 0)], 2 ** 31),
+    ([(0, 0), (0, 1), (1, 2), (1, 1)], 2 ** 31),
+    ([(0, 0), (0, 1), (2, 1), (1, 2)], 2 ** 31),
+    ([(0, 0), (1, 0), (1, 1)], 2 ** 31),
+]
+
+
+@pytest.mark.parametrize("offset", [0., 2. ** -126])
+@pytest.mark.parametrize("corners, far", TINY)
+def test_coordinates_leave_subnormal_lengths_to_lists(monkeypatch, corners, far, offset):
+    """Different lengths may round to the same number there, and ranks break the tie."""
+    _use_coordinates(monkeypatch)
+    monkeypatch.setattr(rips_h1, "_BIT_POINTS", 0)
+    x = torch.tensor([*corners, (far, 0)], dtype=torch.float32).cuda() * 2. ** -149 + offset
+    for r in (math.inf, 1.125 * far * 2. ** -149):
+        f = _graph(x, r)
+        faces, triangles = _search(f)
+        _check_links(f, faces, triangles, nearest=False)
+        for a, b in zip(rips_persistence(x, r), rips_persistence(x, r, backend="giotto")):
+            assert torch.equal(a, b)
+
+
+def test_a_few_tiny_lengths_in_a_large_cloud():
+    q, s = 2. ** -149, 2. ** -118
+    for corners, _ in TINY[:3]:
+        tiny = torch.tensor(corners, dtype=torch.float32) * q
+        i, j = torch.meshgrid(torch.arange(1., 521), torch.arange(65.), indexing="ij")
+        lines = torch.stack(((4 * i + j / 64) * s, 0 * i), -1).view(-1, 2)
+        x = torch.cat((tiny, lines)).cuda()
+        h0, h1 = rips_persistence(x, 1.125 * s)
+        assert len(h1) == 0 and int(h0[:, 1].isfinite().sum()) == 3 + 520 * 64
 
 
 def test_coordinates_give_way_to_lists(monkeypatch):

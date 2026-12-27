@@ -225,7 +225,7 @@ def cech_persistence(
     n = len(points)
     max_radius = float(max_radius)
     # Repeated points meet at radius 0, also if this square underflows.
-    cutoff = max(4 * max_radius ** 2, 5e-324) if max_radius else 0.0
+    cutoff = max(4 * max_radius * max_radius, 5e-324) if max_radius else 0.0
     with torch.cuda.device(points.device), _full_precision():
         h0 = points.new_zeros((n, 2), dtype=torch.float32)
         h0[:, 1] = torch.inf
@@ -234,11 +234,12 @@ def cech_persistence(
 
         if max_dim == 0:
             from flash_ph.cech_stream import _squared
-            from flash_ph.edges import edge_list
+            from flash_ph.edges import near_tiles, spatial_order, tile_pairs, uses_boxes
 
-            # Rips lengths are rounded differently. The same sums as for H1 decide.
-            reach = 2 * max_radius * (1 + points.shape[1] * 2.0 ** -50)
-            i, j, _ = edge_list(points, reach)
+            if uses_boxes(n):
+                points = points[spatial_order(points)]
+            # The marked pairs contain all edges. The same sums as for H1 decide.
+            i, j = tile_pairs(near_tiles(points, 2 * max_radius)[0])
             value = _squared(points, i, j)
             keep = value < cutoff
             value, order = value[keep].sort(stable=True)

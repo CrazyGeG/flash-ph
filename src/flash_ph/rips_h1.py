@@ -139,13 +139,13 @@ def _settle_central(graph: Graph, faces: Tensor, begin: int, end: int) -> Tensor
     axes = graph.axes(begin, end)
     if axes is None:
         return None
-    x, margin = axes
+    x, margin, short = axes
     d, n = x.shape
     left = graph.order.new_empty((int((end - begin) * _LEFT), 4))
     count = torch.zeros(1, dtype=torch.int64, device=x.device)
     kernels.central_links[(n,)](
         x, graph.near, graph.near_rank, *graph.lookup(), faces, left, count, len(left),
-        n, d, begin, end, margin, BY_RANK=2 * (end - begin) < len(graph.order),
+        n, d, begin, end, margin, short, BY_RANK=2 * (end - begin) < len(graph.order),
         LOOKUP=len(graph.table) > 0, num_warps=1)
     found = int(count)
     return left[:found] if found <= len(left) else None

@@ -125,3 +125,26 @@ def test_tensor_diagrams(tensor_core, method, monkeypatch):
     actual = bars(method(x, r, 2))
     monkeypatch.setattr(edges, "_TENSOR_POINTS", len(x) + 1)
     assert actual == bars(method(x, r, 2))
+
+
+def test_separated_octahedra(cuda, monkeypatch):
+    """Each octahedron contributes one H2 bar in both filtrations."""
+    # The centres differ in at least five binary coordinates, so every pair
+    # across groups is farther apart than the antipodes of a single group.
+    groups = 1366
+    bit = torch.arange(64) % 11
+    centres = ((torch.arange(groups)[:, None] >> bit) & 1).float()
+    axes = torch.eye(3).repeat_interleave(64, 1) / 8
+    vertices = torch.cat((axes, -axes)).repeat(groups, 1)
+    x = torch.cat((centres.repeat_interleave(6, 0), vertices), dim=1).cuda()
+    assert x.shape == (8196, 256)
+    for method, cutoff, birth in [(rips_persistence, 1.8, math.sqrt(2)),
+                                  (cech_persistence, .9, math.sqrt(2 / 3))]:
+        with monkeypatch.context() as patch:
+            patch.setattr(edges, "_float_tiles", lambda *a: pytest.fail("unexpected fallback"))
+            actual = method(x, cutoff, 2)
+        h2 = actual[2]
+        assert len(h2) == groups and (h2[:, 0] == birth).all() and h2[:, 1].isinf().all()
+        with monkeypatch.context() as patch:
+            patch.setattr(edges, "_TENSOR_POINTS", len(x) + 1)
+            assert bars(actual) == bars(method(x, cutoff, 2))

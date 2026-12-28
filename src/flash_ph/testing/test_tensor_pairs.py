@@ -86,14 +86,14 @@ def test_shared_offsets(cuda, monkeypatch):
 
 
 def test_near_quantization_boundary(tensor_core):
-    # Adjacent points on opposite sides of a rounding midpoint. Comparing only
-    # their quantized distance to the cutoff would lose the edge.
-    x = torch.zeros(2, 256, device="cuda")
-    x[:, 0] = 1 + 2.0 ** -7
-    x[1, 0] += 2.0 ** -12
+    # The first two points straddle a rounding midpoint. Keep a third point
+    # at zero so centering cannot make their difference exactly representable.
+    x = torch.zeros(3, 256, device="cuda")
     r = 2.0 ** -12
+    x[:2, 0] = 1 + 2.0 ** -7
+    x[1, 0] += r
     q, _, inv = edges._quantize(x, r)
-    assert (q[:, 0].float() / inv).diff().abs() > r
+    assert (q[:2, 0].float() / inv[:2]).diff().abs() > r
     assert len(edges._tensor_pairs(x, r)[0]) == 1
     assert len(edges.edge_list(x, r, max_edges=0)[0]) == 0
     above = math.nextafter(r, math.inf)

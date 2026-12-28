@@ -362,12 +362,49 @@ def test_rows_of_bits(monkeypatch, kind, n, d, cutoff, held):
         assert torch.equal(a.cpu(), b)
 
 
+@pytest.mark.parametrize("held", [160, 2])
+def test_sample_batch_reuse_and_retry(monkeypatch, held):
+    """The first full pass uses the last batch first. A forced retry must visit every edge."""
+    eye = torch.eye(3, device="cuda")
+    points = torch.cat((eye, -eye))
+    expected = full_complex("rips", points.cpu(), math.inf, 2)
+    _use_bits(monkeypatch, held)
+    monkeypatch.setattr(rips_h1, "_BIT_FIRST", 1)
+    monkeypatch.setattr(rips_h1, "_BIT_RATIO", 1.25)
+    monkeypatch.setattr(rips_h2, "_MANY", 0)
+    monkeypatch.setattr(rips_h2, "_SAMPLE", 3)
+    builds, capacities = [], []
+    bit_rows, emit = rips_h2.bit_rows, rips_h2.emit
+
+    def traced(g):
+        builds.append(0)
+        for batch in bit_rows(g):
+            builds[-1] += 1
+            yield batch
+
+    def small(launch, columns, device, capacity):
+        def counted(out, count, size):
+            capacities.append(size)
+            launch(out, count, size)
+        return emit(counted, columns, device, 1)
+
+    monkeypatch.setattr(rips_h2, "bit_rows", traced)
+    monkeypatch.setattr(rips_h2, "emit", small)
+    assert bars(rips_persistence(points, math.inf, 2)) == expected
+    assert len(capacities) == 2 and capacities[1] > 1
+    # Six intervals between the seven bounds fit in one or three batches.
+    assert builds == ([1] if held == 160 else [3, 2, 3])
+
+
 def test_output_is_sized_by_a_sample(monkeypatch):
     """Noise around a torus leaves many points that the first one does not see."""
     g = torch.Generator().manual_seed(0)
     angle = 2 * math.pi * torch.rand(1500, 2, generator=g)
     points = torch.cat((angle.cos(), angle.sin()), 1) + .15 * torch.randn(1500, 4, generator=g)
-    expected = rips_persistence(points.cuda(), math.inf, 2)
+    # The full graph has 1,124,250 edges. Both calls would otherwise sample.
+    with monkeypatch.context() as control:
+        control.setattr(rips_h2, "_MANY", 1 << 62)
+        expected = rips_persistence(points.cuda(), math.inf, 2)
     sizes, real = [], rips_h2.emit
 
     def emit(launch, columns, device, capacity):
@@ -379,6 +416,7 @@ def test_output_is_sized_by_a_sample(monkeypatch):
     monkeypatch.setattr(rips_h2, "_BIT_WORK", 0)
     for a, b in zip(rips_persistence(points.cuda(), math.inf, 2), expected):
         assert torch.equal(a, b)
+    assert sizes
     assert all(size <= capacity for size, capacity in sizes)
     # Neither more than needed, if there is much.
     assert all(capacity <= 1.3 * size for size, capacity in sizes if size > 1 << 18)

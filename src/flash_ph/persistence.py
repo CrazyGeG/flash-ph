@@ -146,10 +146,10 @@ def rips_persistence(
 
     # Apply the same public ordering to all higher-dimensional backends.
     if device.type == "cuda" and backend == "gpu":
-        from flash_ph.gpu_pairs import higher
+        from flash_ph.gpu_pairs import higher_intervals
 
         with torch.cuda.device(device):
-            diagrams = higher(filt, max_dim, mst_idx, intervals=True)
+            diagrams = higher_intervals(filt, max_dim, mst_idx)
     else:
         diagrams = giotto.from_filtration(filt, n, max_dim, max_edge_length, device)
     return [h0] + [_sort_diagram(diag) for diag in diagrams]
@@ -278,10 +278,10 @@ def rips_apparent_pairs(
         _edge_vertices(filt, ranks[apparent]),
     )]
     if max_dim and device.type == "cuda":
-        from flash_ph.gpu_pairs import higher
+        from flash_ph.gpu_pairs import higher_apparent_pairs
 
         with torch.cuda.device(device):
-            return result + higher(filt, max_dim)
+            return result + higher_apparent_pairs(filt, max_dim)
     if max_dim >= 1:
         from flash_ph.reduce_h1_gpu import _h1_apparent_pairs
 

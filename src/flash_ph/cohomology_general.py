@@ -7,6 +7,9 @@ from flash_ph._legacy.cohomology_general import (
     compute_global_ranks,
     general_cohomology_reduce,
 )
-from flash_ph.cpu_cohomology import reduce_columns as _general_cohomology_reduce_v2
+from flash_ph import cpu_cohomology as _columns
+
+# Preserve the private name used by older callers.
+_general_cohomology_reduce_v2 = _columns.reduce_columns
 
 __all__ = ["compute_global_ranks", "general_cohomology_reduce"]

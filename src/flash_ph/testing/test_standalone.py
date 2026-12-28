@@ -3,7 +3,12 @@ import torch
 
 
 def test_global_ranks_and_both_column_reducers():
-    from flash_ph.cohomology_general import compute_global_ranks, general_cohomology_reduce
+    from flash_ph.cohomology_general import (
+        _general_cohomology_reduce_v2, compute_global_ranks, general_cohomology_reduce,
+    )
+    from flash_ph.cpu_cohomology import reduce_columns
+
+    assert _general_cohomology_reduce_v2 is reduce_columns
 
     points = torch.tensor([[0], [1]], dtype=torch.int32)
     edges = torch.tensor([[0, 1]], dtype=torch.int32)

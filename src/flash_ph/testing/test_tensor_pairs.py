@@ -1,0 +1,127 @@
+"""Conservative INT8 screening and the two consumers of the resulting pairs."""
+import math
+
+import pytest
+import torch
+
+pytest.importorskip("triton")
+
+from flash_ph import cech_persistence, edges, rips_persistence
+from flash_ph.rips import rips_filtration
+from flash_ph.testing.reference import bars
+
+
+@pytest.fixture
+def cuda():
+    if (not torch.cuda.is_available() or torch.version.cuda is None
+            or torch.cuda.get_device_capability()[0] < 8):
+        pytest.skip("requires an NVIDIA GPU with compute capability 8.0 or higher")
+
+
+@pytest.fixture
+def tensor_core(cuda, monkeypatch):
+    monkeypatch.setattr(edges, "_TENSOR_POINTS", 1)
+
+
+def test_row_bounds():
+    """Check the cached quantities independently of the Triton kernel."""
+    x = torch.randn(20, 513, generator=torch.Generator().manual_seed(7))
+    x[0] = 0
+    x[1] = 2.0 ** 22
+    x[2] *= 2.0 ** -30
+    for radius in (2.0 ** -16, 1., 2.0 ** 16):
+        q, bias, inv = edges._quantize(x, radius)
+        assert torch.equal(inv.log2(), inv.log2().round())
+        y = q.double() / inv[:, None]
+        error = (x.double() - y).norm(dim=1)
+        expected = (y.square().sum(1) - 2 * (radius / 2 + error).square()) * inv
+        assert bias.isfinite().all() and (bias <= expected).all()
+
+
+def test_tensor_dispatch(cuda, monkeypatch):
+    """A spatially sorted cloud, with exactly one edge per pair of duplicates."""
+    x = torch.randn(4097, 257, generator=torch.Generator().manual_seed(8))
+    x = x.repeat_interleave(2, dim=0)[:-1].cuda()
+    monkeypatch.setattr(edges, "_float_tiles", lambda *a: pytest.fail("unexpected fallback"))
+    i, j, distance = rips_filtration(x, .01)[:3]
+    assert torch.equal(i, torch.arange(0, 8192, 2, device="cuda"))
+    assert torch.equal(j, i + 1) and (distance == 0).all()
+
+
+@pytest.mark.parametrize("n,d", [(143, 257), (256, 960), (37, 16_384)])
+def test_tensor_filtration(tensor_core, n, d):
+    """Exercise both tails of the dot product, signed inputs and varying row scales."""
+    x = torch.randn(n, d, generator=torch.Generator().manual_seed(d))
+    x[0] = 0
+    x[1::3] /= 4
+    x[2] = x[3]
+    x[4] *= 64
+    points = x.cuda()
+    radius = math.sqrt(d) * .95
+    pairs = edges._tensor_pairs(points, radius)
+    assert pairs is not None and 0 < len(pairs[0]) < n * (n - 1) // 2
+    actual = rips_filtration(points, radius)
+    expected = rips_filtration(x, radius)
+    for a, b in zip(actual[:-1], expected[:-1]):
+        torch.testing.assert_close(a.cpu(), b, rtol=0, atol=0)
+
+
+def test_near_quantization_boundary(tensor_core):
+    # Adjacent points on opposite sides of a rounding midpoint. Comparing only
+    # their quantized distance to the cutoff would lose the edge.
+    x = torch.zeros(2, 256, device="cuda")
+    x[:, 0] = 1 + 2.0 ** -7
+    x[1, 0] += 2.0 ** -12
+    r = 2.0 ** -12
+    q, _, inv = edges._quantize(x, r)
+    assert (q[:, 0].float() / inv).diff().abs() > r
+    assert len(edges._tensor_pairs(x, r)[0]) == 1
+    assert len(edges.edge_list(x, r, max_edges=0)[0]) == 0
+    above = math.nextafter(r, math.inf)
+    assert edges.edge_list(x, above)[2].item() == r
+    with pytest.raises(MemoryError, match="max_simplices"):
+        edges.edge_list(x, above, max_edges=0)
+    with pytest.raises(MemoryError, match="max_simplices"):
+        edges.near_tiles(x, edges.squared(above), max_edges=0)
+
+
+def test_tensor_tiles(tensor_core, monkeypatch):
+    """Counts, signed high bits and ordering survive multiple launches."""
+    monkeypatch.setattr(edges, "_MAX_TILES", 1)
+    x = torch.arange(259., device="cuda")[:, None].expand(-1, 256).contiguous()
+    tiles, marked, unsure = edges.near_tiles(x, (16 * 35.) ** 2)
+    i, j = edges.tile_pairs(tiles)
+    key = (i * len(x) + j).sort().values
+    a, b = torch.triu_indices(len(x), len(x), 1, device="cuda")
+    assert torch.equal(key, (a * len(x) + b)[b - a < 35])
+    assert marked == len(i) and unsure == 0
+    bits = tiles.bits[:, :, None] >> torch.arange(32, device="cuda") & 1
+    assert torch.equal(tiles.counts[:, :32], bits.sum(1))
+    assert torch.equal(tiles.counts[:, 32:], bits.sum(2))
+    assert torch.equal(tiles.size, bits.sum((1, 2)))
+    tile_key = tiles.i * len(x) + tiles.j
+    assert (tile_key.diff() > 0).all()
+    empty, marked, unsure = edges.near_tiles(x, 1.)
+    assert len(empty.i) == marked == unsure == 0
+
+
+def test_fallback(tensor_core, monkeypatch):
+    x = torch.zeros(135, 256, device="cuda")
+    assert edges._tensor_pairs(x, math.inf) is None
+    assert edges._tensor_pairs(x, 2.0 ** -17) is None
+    assert edges._tensor_pairs(x + 2.0 ** 23, 1.) is None
+    assert edges._tensor_pairs(x[:, :255], 1.) is None
+    monkeypatch.setattr(edges, "_MAX_UNCLEAR", 4)
+    assert edges._tensor_pairs(x, 1.) is None
+    count = len(x) * (len(x) - 1) // 2
+    assert len(edges.edge_list(x, 1.)[0]) == count
+    assert edges.near_tiles(x, 1.)[1:] == (count, 0)
+
+
+@pytest.mark.parametrize("method", [rips_persistence, cech_persistence])
+def test_tensor_diagrams(tensor_core, method, monkeypatch):
+    x = torch.randn(21, 257, generator=torch.Generator().manual_seed(17)).cuda()
+    r = 22.5 if method is rips_persistence else 11.25
+    actual = bars(method(x, r, 2))
+    monkeypatch.setattr(edges, "_TENSOR_POINTS", len(x) + 1)
+    assert actual == bars(method(x, r, 2))

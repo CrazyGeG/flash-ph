@@ -28,7 +28,7 @@ from flash_ph.graph import Graph
 from flash_ph.h2 import Search, number
 from flash_ph.kernels import rips_h2 as kernels
 from flash_ph.late import emit
-from flash_ph.rips_h1 import bit_rows, rank_matrix
+from flash_ph.rips_bits import bit_rows, rank_matrix
 
 # Fewest edges times the degree by which a graph is too dense for lists.
 _BIT_WORK = 1 << 24

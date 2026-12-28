@@ -4,13 +4,13 @@ from __future__ import annotations
 import torch
 
 from flash_ph._limits import H2_TILE_ROWS as _TILE_ROWS
+from flash_ph._results import SimplexPairs
 from flash_ph.boruvka import forest_death_ranks, spanning_forest
 from flash_ph.gpu_reduction import reduce_pairs, reduced_batches
 from flash_ph.kernels.implicit import apparent_tets
 from flash_ph.kernels.link_components import component_batches
 from flash_ph.kernels.links import Links
-from flash_ph.persistence import SimplexPairs, _edge_vertices
-from flash_ph.rips import RipsFiltration
+from flash_ph.rips import RipsFiltration, _edge_vertices
 
 _BATCH = 65_536
 

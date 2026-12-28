@@ -132,8 +132,8 @@ def test_gpu_public_dispatch(monkeypatch):
     def unexpected(*args, **kwargs):
         pytest.fail("unexpected CPU fallback")
 
-    monkeypatch.setattr("flash_ph.persistence._rips_h1h2_giotto", unexpected)
-    monkeypatch.setattr("flash_ph.decomposition._cliques", unexpected)
+    monkeypatch.setattr("flash_ph.giotto.from_filtration", unexpected)
+    monkeypatch.setattr("flash_ph.cpu_reduction._cliques", unexpected)
     monkeypatch.setattr("flash_ph.rips_h1.rips_h1", unexpected)
     points = torch.cat([torch.eye(3), -torch.eye(3)]).cuda()
     obj = RipsComplex(points, 1.5)

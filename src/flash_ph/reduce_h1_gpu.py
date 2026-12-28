@@ -13,9 +13,9 @@ import numpy as np
 import torch
 from torch import Tensor
 
+from flash_ph._results import SimplexPairs
 from flash_ph.kernels.triangle_kernel import triangle_enumerate
-from flash_ph.persistence import SimplexPairs, _edge_vertices
-from flash_ph.rips import RipsFiltration
+from flash_ph.rips import RipsFiltration, _edge_vertices
 
 
 def _ranked_triangles(filt: RipsFiltration, **limits):

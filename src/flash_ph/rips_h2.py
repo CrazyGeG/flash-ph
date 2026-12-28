@@ -43,6 +43,7 @@ def search(graph: Graph, ends: Tensor, limit: float, size: int) -> Search:
     root = ends.new_empty(E)
     start = ends.new_zeros((E, 2))
     ranks = rank_matrix(graph, ends, 1 / 8, _BIT_WORK)
+    saved = None
     if ranks is None:
         rows = graph.rows((graph.order < E).nonzero()[:, 0])
         launches = list(graph.by_width(rows))
@@ -56,13 +57,33 @@ def search(graph: Graph, ends: Tensor, limit: float, size: int) -> Search:
         words = (graph.n + 31) // 32
         lanes = max(32, triton.next_power_of_2(words))
 
-        def launch(*out, step=1):
-            for edges, index, bits in bit_rows(graph):
+        def run(edges, index, bits, *out, step=1):
+            if step > 1:
                 edges, index = edges[::step].contiguous(), index[::step].contiguous()
-                kernels.dense_forest[(len(edges),)](
-                    edges, ends, index, bits, ranks, graph.ptr, graph.near,
-                    faces, root, start, *out, graph.n, words,
-                    WORDS=lanes, num_warps=max(1, lanes // 256))
+            kernels.dense_forest[(len(edges),)](
+                edges, ends, index, bits, ranks, graph.ptr, graph.near,
+                faces, root, start, *out, graph.n, words,
+                WORDS=lanes, num_warps=max(1, lanes // 256))
+
+        def launch(*out, step=1):
+            nonlocal saved
+            left = E
+            # Each link uses edge ranks and its own matrices. Search the final
+            # sample batch first, then rebuild only the preceding batches.
+            if saved is not None:
+                run(*saved, *out)
+                left -= len(saved[0])
+                if not left:
+                    return  # The same single batch also suffices for retries.
+                saved = None
+            for edges, index, bits in bit_rows(graph):
+                left -= len(edges)
+                if step > 1 and not left:
+                    saved = edges, index, bits
+                run(edges, index, bits, *out, step=step)
+                del edges, index, bits
+                if not left:
+                    break
 
     room = E + E // 8 if ranks is None else 3 * E
     if ranks is not None and E > _MANY:
@@ -70,6 +91,7 @@ def search(graph: Graph, ends: Tensor, limit: float, size: int) -> Search:
         launch(ends.new_empty((1, 3)), count, 0, step=_SAMPLE)
         room = int(1.1 * _SAMPLE * int(count))
     tree = emit(launch, 3, ends.device, max(1 << 16, room))
+    del saved, ranks
     if len(tree) >= 1 << 31:
         raise MemoryError("Too many link edges for exact H2")
     edge, x, parent = tree.T

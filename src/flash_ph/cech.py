@@ -19,6 +19,7 @@ from torch import Tensor
 from flash_ph import edges
 from flash_ph.cech_geometry import ball_values, margin, radius
 from flash_ph.edges import pair_squares
+from flash_ph.geometry import CellSearch
 from flash_ph.graph import Graph
 from flash_ph.h1 import Search
 from flash_ph.kernels import cech as kernels
@@ -134,10 +135,10 @@ class Cech:
         return Search(faces, triangles[keep][order], ball)
 
     @staticmethod
-    def tetrahedra(*args):
+    def tetrahedra(graph: Graph, ends: Tensor, limit: float, size: int) -> CellSearch:
         from flash_ph.cech_h2 import search
 
-        return search(*args)
+        return search(graph, ends, limit, size)
 
     @staticmethod
     def settle(late: Late, pairs: Tensor) -> Tensor:

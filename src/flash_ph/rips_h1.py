@@ -24,6 +24,7 @@ import triton
 
 from flash_ph import rips_bits
 from flash_ph.edges import lengths, pair_squares, squared
+from flash_ph.geometry import CellSearch
 from flash_ph.graph import Graph
 from flash_ph.h1 import Search, diagrams
 from flash_ph.kernels import critical as kernels
@@ -167,10 +168,10 @@ class Rips:
         return Search(faces, out, graph.length[out[:, 0]])
 
     @staticmethod
-    def tetrahedra(*args):
+    def tetrahedra(graph: Graph, ends: Tensor, limit: float, size: int) -> CellSearch:
         from flash_ph.rips_h2 import search
 
-        return search(*args)
+        return search(graph, ends, limit, size)
 
     @staticmethod
     def settle(late: Late, pairs: Tensor) -> Tensor:

@@ -118,6 +118,14 @@ It tries this for at least 8,192 points, $256 \le d \le 16{,}384$, cutoff
 $2^{-16} \le r \le 2^{16}$ and coordinates of magnitude at most $2^{22}$.
 The box test uses the larger blocks. Only the surviving blocks need dot products.
 
+A large common offset on even one axis can make the quantization too coarse
+to discard distant pairs. For the screen only, subtract the midpoint of an
+axis if its endpoints have the same sign and the larger magnitude is at most
+twice the smaller one. The midpoint of those float32 endpoints is exact in
+float64. Every coordinate is within a factor of two of that midpoint, so
+Sterbenz's lemma makes the subtraction exact too. Denote the shifted points
+by $x_i$. Their distances are unchanged.
+
 Choose a power of two $s_i$ in $[2^{-32}, 2^{16}]$ from the largest magnitude
 in row $i$. Round $x_i/s_i$ to signed bytes $q_i$. Write $y_i=s_i q_i$ and
 $e_i=\lVert x_i-y_i\rVert_2$. For every edge, the triangle inequality gives
@@ -148,7 +156,8 @@ inequality. Equality must pass this screen.
 
 Each nonempty block appends its candidates to a buffer of at most $2^{24}$ pairs.
 If the count exceeds capacity, the search discards the candidates and repeats
-with the ordinary tiles. Otherwise float64 differences of the original
+with the ordinary tiles. This can happen even for a sparse graph if the
+quantization errors are large. Otherwise float64 differences of the original
 coordinates decide the strict cutoff. Explicit filtrations sort by length and
 colex. Automatic diagrams pack the surviving edges back into the usual
 $32 \times 32$ tiles in block order for the neighbour lists.

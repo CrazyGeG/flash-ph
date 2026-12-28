@@ -23,15 +23,19 @@ def tensor_core(cuda, monkeypatch):
     monkeypatch.setattr(edges, "_TENSOR_POINTS", 1)
 
 
-def test_row_bounds():
-    """Check the cached quantities independently of the Triton kernel."""
-    x = torch.randn(20, 513, generator=torch.Generator().manual_seed(7))
+@pytest.mark.parametrize("device", ["cpu", "cuda"])
+def test_row_bounds(device):
+    """Check all inverse scales and cached bounds independently of the dot product."""
+    if device == "cuda" and not torch.cuda.is_available():
+        pytest.skip("CUDA required")
+    powers = torch.arange(-32, 17, device=device)
+    x = torch.rand(len(powers), 513, generator=torch.Generator().manual_seed(7)).to(device)
+    x[:, 0] = 1
+    x *= torch.exp2(powers.float() + 6)[:, None]
     x[0] = 0
-    x[1] = 2.0 ** 22
-    x[2] *= 2.0 ** -30
     for radius in (2.0 ** -16, 1., 2.0 ** 16):
         q, bias, inv = edges._quantize(x, radius)
-        assert torch.equal(inv.log2(), inv.log2().round())
+        assert torch.equal(inv, torch.exp2(-powers.float()))
         y = q.double() / inv[:, None]
         error = (x.double() - y).norm(dim=1)
         expected = (y.square().sum(1) - 2 * (radius / 2 + error).square()) * inv
@@ -64,6 +68,21 @@ def test_tensor_filtration(tensor_core, n, d):
     expected = rips_filtration(x, radius)
     for a, b in zip(actual[:-1], expected[:-1]):
         torch.testing.assert_close(a.cpu(), b, rtol=0, atol=0)
+
+
+def test_shared_offsets(cuda, monkeypatch):
+    """A few thousand edges, but a dominant constant axis used to fill the buffer."""
+    x = torch.randn(8192, 960, generator=torch.Generator().manual_seed(0)).cuda()
+    x[:, 0] = 100
+    x[:, 1] -= 100
+    with monkeypatch.context() as control:
+        control.setattr(edges, "_TENSOR_POINTS", len(x) + 1)
+        expected = rips_filtration(x, 40.)
+    monkeypatch.setattr(edges, "_float_tiles", lambda *a: pytest.fail("unexpected fallback"))
+    actual = rips_filtration(x, 40.)
+    assert 0 < len(actual.edge_i) < len(x)
+    for a, b in zip(actual[:-1], expected[:-1]):
+        torch.testing.assert_close(a, b, rtol=0, atol=0)
 
 
 def test_near_quantization_boundary(tensor_core):
@@ -116,6 +135,22 @@ def test_fallback(tensor_core, monkeypatch):
     count = len(x) * (len(x) - 1) // 2
     assert len(edges.edge_list(x, 1.)[0]) == count
     assert edges.near_tiles(x, 1.)[1:] == (count, 0)
+
+
+def test_late_overflow(tensor_core, monkeypatch):
+    """Keep an edge from the first launch when a later launch forces a restart."""
+    monkeypatch.setattr(edges, "_MAX_UNCLEAR", 4)
+    monkeypatch.setattr(edges, "_MAX_TILES", 1)
+    # An outer tile covers 32 blocks of 128 points. Only the last block is dense.
+    x = torch.randn(4096 + 128, 256, generator=torch.Generator().manual_seed(1)).cuda()
+    x[0] = x[1]
+    x[4096:] = 100
+    assert len(edges._tensor_pairs(x[:4096], .01)[0]) == 1
+    assert edges._tensor_pairs(x, .01) is None
+    tiles, count, _ = edges.near_tiles(x, .01**2)
+    i, j = edges.tile_pairs(tiles)
+    assert count == 1 + 128 * 127 // 2
+    assert ((i == 0) & (j == 1)).sum() == 1
 
 
 @pytest.mark.parametrize("method", [rips_persistence, cech_persistence])

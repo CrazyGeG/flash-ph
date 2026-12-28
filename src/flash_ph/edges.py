@@ -171,7 +171,9 @@ def _box_pairs(low: Tensor, high: Tensor, above: float):
     return map(tile_pairs, _slabs(Tiles(*map(torch.cat, zip(*outer)))))
 
 
-def _quantize(points: Tensor, radius: float) -> tuple[Tensor, Tensor, Tensor]:
+def _quantize(
+    points: Tensor, radius: float, origin: Tensor | None = None,
+) -> tuple[Tensor, Tensor, Tensor]:
     """INT8 rows, their lower bounds and inverse scales. See ALGORITHM.md, Section 3.1."""
     n, d = points.shape
     q = torch.empty((n, d), device=points.device, dtype=torch.int8)
@@ -181,6 +183,8 @@ def _quantize(points: Tensor, radius: float) -> tuple[Tensor, Tensor, Tensor]:
     for start in range(0, n, batch):
         rows = slice(start, start + batch)
         x = points[rows].double()
+        if origin is not None:
+            x -= origin
         peak = x.abs().amax(1).clamp_min(2.0 ** -26)
         exponent = torch.frexp(peak / 127).exponent
         scale = torch.ldexp(torch.ones_like(peak), exponent)
@@ -214,13 +218,18 @@ def _tensor_pairs(points: Tensor, radius: float) -> tuple[Tensor, Tensor] | None
     if end < n:
         lo, hi = points[end:].aminmax(dim=0, keepdim=True)
         low, high = torch.cat((low, lo)), torch.cat((high, hi))
-    if torch.maximum(high.max(), -low.min()) > 2.0 ** 22:
+    lo, hi = low.amin(0).double(), high.amax(0).double()
+    if torch.maximum(hi.max(), -lo.min()) > 2.0 ** 22:
         return None
     scale = 2.0 ** -math.frexp(radius)[1]
     _, above = _screen(radius * scale, d)
     blocks = _box_pairs(low.T.contiguous() * scale, high.T.contiguous() * scale, above)
 
-    q, bias, inv = _quantize(points, radius)
+    # A shared offset can consume all the bits of a row. Shift only axes whose
+    # endpoints have the same sign and differ by at most a factor of two.
+    # Their midpoint and every subtraction are exact in float64 (Sterbenz).
+    origin = torch.where((hi <= 2 * lo) | (lo >= 2 * hi), (lo + hi) / 2, 0.)
+    q, bias, inv = _quantize(points, radius, origin if origin.any() else None)
     capacity = min(_MAX_UNCLEAR, max(1 << 20, 64 * n))
     pairs = points.new_empty(capacity, dtype=torch.int64)
     count = pairs.new_zeros(1)

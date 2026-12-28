@@ -54,11 +54,20 @@ def main():
     with patch.object(edges, "_TENSOR_POINTS", len(x) + 1):
         expected, baseline, peak = measure(x, cutoff, args.repeats)
     print(f"Float32 screen  {baseline:.4f} s  {peak:.2f} GiB", flush=True)
-    with patch.object(edges, "_float_tiles", side_effect=RuntimeError("INT8 screen fell back")):
+    ordinary, fallback = edges._float_tiles, False
+
+    def track_fallback(*args):
+        # Retaining the call arguments would keep sorted clouds alive across trials.
+        nonlocal fallback
+        fallback = True
+        return ordinary(*args)
+
+    with patch.object(edges, "_float_tiles", track_fallback):
         actual, elapsed, peak = measure(x, cutoff, args.repeats)
+    label = "Float fallback" if fallback else "INT8 screen"
     for left, right in zip(actual, expected):
         torch.testing.assert_close(left, right, rtol=0, atol=0)
-    print(f"INT8 screen     {elapsed:.4f} s  {peak:.2f} GiB")
+    print(f"{label:16}{elapsed:.4f} s  {peak:.2f} GiB")
     print(f"{len(actual[0]):,} edges, identical lengths and CSR, {baseline / elapsed:.2f}x")
 
 

@@ -31,7 +31,7 @@ class RipsComplex:
     Parameters
     ----------
     points : Tensor or ndarray
-        (n, d) point cloud coordinates.
+        (n, d) coordinates. The complex takes a snapshot at construction.
     max_edge_length : float
         Maximum edge length for the Rips filtration.
 
@@ -44,7 +44,12 @@ class RipsComplex:
     """
 
     def __init__(self, points, max_edge_length: float):
-        self._points = _prepare_rips_points(points, max_dim=0)
+        # Keep cached intervals and on-demand simplex queries on one point cloud.
+        # NumPy inputs and dtype conversions already have private storage.
+        prepared = _prepare_rips_points(points, max_dim=0)
+        self._points = prepared.detach()
+        if prepared is points:
+            self._points = self._points.clone()
         self._max_edge_length = _validate_cutoff(max_edge_length)
         self._diagrams = None
 

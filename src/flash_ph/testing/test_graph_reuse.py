@@ -2,6 +2,7 @@
 
 import math
 import os
+import weakref
 from types import SimpleNamespace
 
 import pytest
@@ -88,3 +89,59 @@ def test_projection_in_small_batches(kernel_device, monkeypatch):
     monkeypatch.setattr(h2, "_STACK", 4)
     assert torch.equal(h2._flow(g, ends, search, cells), expected)
     assert bars(h1.diagrams(Rips, x, math.inf, 2)) == full_complex("rips", x, math.inf, 2)
+
+
+def _bridge():
+    # Point 64 is farthest from the first cluster but bridges points 62 and 63.
+    x = torch.zeros(65, 2, dtype=torch.float32)
+    x[:62, 0] = torch.linspace(-2., -1.99, 62, dtype=x.dtype)
+    x[62:] = torch.tensor([[1.25, .7], [1.25, -.7], [2., 0.]], dtype=x.dtype)
+    return x * 1e38
+
+
+def test_outlier_checks_distance_before_peeling(monkeypatch):
+    from flash_ph import h1
+    from flash_ph.rips_h1 import Rips
+
+    def unexpected(*args):
+        pytest.fail("The two largest distances differ by a factor of only 1.2")
+
+    monkeypatch.setattr(h1, "pair_squares", unexpected)
+    assert h1._outlier(Rips, _bridge()) is None
+
+
+def test_h0_keeps_bridge_at_extreme_scale(kernel_device):
+    from flash_ph import h1, rips_persistence
+    from flash_ph.rips_h1 import Rips
+
+    x = _bridge()
+    # All MST edges fit below this cutoff, even though some other pairs overflow.
+    expected = rips_persistence(x, 3.39e38, max_dim=0)[0]
+    assert int((expected[:, 1] > 1.2e38).sum()) == 2
+    if kernel_device == "cuda":
+        found = rips_persistence(x.cuda(), math.inf, max_dim=0)[0].cpu()
+    else:
+        found = h1.diagrams(Rips, x, math.inf, 0)[0]
+    assert torch.equal(found, expected)
+
+
+def test_emit_releases_short_buffer_before_retry(monkeypatch):
+    from flash_ph import late
+
+    empty = torch.empty
+    outputs = []
+
+    def allocate(shape, **kwargs):
+        if shape == (12, 3):
+            assert outputs[0]() is None
+        return empty(shape, **kwargs)
+
+    def launch(out, count, capacity):
+        outputs.append(weakref.ref(out))
+        count.fill_(12)
+        out.fill_(capacity)
+
+    monkeypatch.setattr(torch, "empty", allocate)
+    result = late.emit(launch, 3, "cpu", capacity=10)
+    assert len(outputs) == 2
+    assert result.shape == (12, 3) and (result == 12).all()

@@ -14,7 +14,6 @@ have a parent. ALGORITHM.md has the proofs and the margins for rounding.
 from __future__ import annotations
 
 from itertools import combinations
-import math
 
 import torch
 from torch import Tensor

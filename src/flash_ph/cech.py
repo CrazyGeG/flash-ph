@@ -99,13 +99,17 @@ class Cech:
     def value(square: Tensor) -> Tensor:
         return square
 
-    lengths = staticmethod(pair_squares)
+    @staticmethod
+    def lengths(points: Tensor, i: Tensor, j: Tensor, cutoff: float = math.inf) -> Tensor:
+        return pair_squares(points, i, j, cutoff)
 
     @staticmethod
     def square(value: float) -> float:
         return value
 
-    unit = staticmethod(radius)
+    @staticmethod
+    def unit(square: Tensor) -> Tensor:
+        return radius(square)
 
     @staticmethod
     def is_witness(late: Late, i: Tensor, j: Tensor, m: Tensor) -> Tensor:

@@ -67,7 +67,7 @@ class Geometry(Protocol[_Context]):
         ...
 
     @staticmethod
-    def unit(value: Tensor) -> Tensor:
+    def unit(value: Tensor, /) -> Tensor:
         """Return public float32 lengths or radii."""
         ...
 

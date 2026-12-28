@@ -50,7 +50,10 @@ _UNSURE = 1000
 def _add_bits(bits: Tensor, graph: Tensor, i: Tensor, j: Tensor) -> None:
     """Set entries (i, j) and (j, i) of the bit matrix of each edge's graph."""
     _, n, words = bits.shape
-    for part in torch.arange(len(i), device=i.device).split(1 << 24):
+    # Slices keep the three input vectors as views, including in the last chunk.
+    chunk = 1 << 24
+    for start in range(0, len(i), chunk):
+        part = slice(start, start + chunk)
         g, u, v = graph[part], i[part], j[part]
         for row, column in ((u, v), (v, u)):
             bit = (torch.ones_like(column) << (column & 31)).int()
@@ -69,23 +72,34 @@ def bit_rows(graph: Graph):
     bounds = [0, first] + [round(first * (end / first) ** (g / graphs))
                            for g in range(1, graphs + 1)]
     held = min(_BIT_GRAPHS, max(1, _BIT_BYTES // (4 * n * words)))
-    base = torch.zeros((1, n, words), dtype=torch.int32, device=device)
+    base = None
     for g in range(0, len(bounds) - 1, held):
         limits = bounds[g:g + held + 1]
-        at = ((graph.order >= limits[0]) & (graph.order < limits[-1])).nonzero()[:, 0]
+        # A single batch with no rejected pairs already has the right tile order.
+        if limits[0] == 0 and limits[-1] == len(graph.order):
+            at = slice(None)
+        else:
+            at = ((graph.order >= limits[0]) & (graph.order < limits[-1])).nonzero()[:, 0]
         # Matrix k has all edges below limits[k].
         index = torch.searchsorted(torch.tensor(limits, dtype=torch.int32, device=device),
                                    graph.order[at], right=True, out_int32=True)
         # Programs that run together read the same rows if the edges are in tile order.
         order = index.byte().argsort(stable=True)
-        at, index = at[order], index[order]
+        at = order if isinstance(at, slice) else at[order]
+        index = index[order]
+        del order
         bits = torch.zeros((len(limits), n, words), dtype=torch.int32, device=device)
-        bits[0] = base[0]
+        if base is not None:
+            bits[0] = base
+            base = None
         _add_bits(bits, index, graph.i[at], graph.j[at])
         torch.cumsum(bits, 0, dtype=torch.int32, out=bits)
-        base = bits[-1:].clone()
-        yield graph.order[at], index - 1, bits
-        del bits
+        if g + held < len(bounds) - 1:
+            base = bits[-1].clone()
+        edges = graph.order[at]
+        del at
+        yield edges, index.sub_(1), bits
+        del edges, index, bits
 
 
 def rank_matrix(graph: Graph, ends: Tensor, share: float, work: int) -> Tensor | None:

@@ -82,3 +82,27 @@ def test_tied_births_and_gradient_tracked_input(device, backend):
     torch.testing.assert_close(h1.cpu(), torch.tensor([[2., 5**0.5], [2., 8**0.5]]))
     full = rips_persistence(x, float("inf"), max_dim=0)[0]
     assert torch.isposinf(full[:, 1]).sum() == 1
+
+
+@pytest.mark.parametrize("storage", ["float32", "strided", "float64", "numpy"])
+def test_wrapper_takes_snapshot(storage):
+    x = torch.tensor([[0., 0.], [1., 0.], [1., 1.], [0., 1.]], dtype=torch.float32)
+    if storage == "strided":
+        x = x.repeat_interleave(2, dim=1)[:, ::2]
+    elif storage == "float64":
+        x = x.double()
+    elif storage == "numpy":
+        x = x.numpy()
+
+    rips = RipsComplex(x, 1.1)
+    rips.compute_persistence()
+    simplices = rips.decomposition().simplices
+    assert rips.betti_numbers() == [1, 1]
+
+    x[2] = x[0]  # The caller's cloud no longer contains a loop.
+    essential = [sum(d is None for d in pairs.as_dict().values())
+                 for pairs in rips.persistence_pairs()]
+    assert essential == rips.betti_numbers()
+    assert rips.decomposition().simplices == simplices
+    rips.compute_persistence()
+    assert rips.betti_numbers() == [1, 1]

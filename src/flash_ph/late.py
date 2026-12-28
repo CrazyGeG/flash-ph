@@ -67,6 +67,8 @@ def emit(launch, columns: int, device, capacity: int = 1 << 20, dtype=torch.int3
             return out[:size]
         if size > most:
             raise TooMany
+        # Release the undersized output before allocating the replacement.
+        del out
         capacity = size
 
 

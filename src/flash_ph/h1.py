@@ -505,7 +505,9 @@ def _outlier(kind, points: Tensor) -> tuple[Tensor, Tensor] | None:
     diameters from a - b to a + 2b, and it only changes H0 if these have the same radius
     in float32.
     """
-    centre = points[:3].median(0).values
+    # Promote before subtracting. Opposite finite float32 coordinates can
+    # otherwise make a finite distance infinite and fake an isolated point.
+    centre = points[:3].median(0).values.double()
     distance = torch.linalg.vector_norm(points - centre, dim=1, dtype=torch.float64)
     (a, b), (far, _) = distance.topk(2)
     if not a > 5 * b:

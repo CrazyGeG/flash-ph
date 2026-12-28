@@ -242,7 +242,7 @@ def rips_persistence_pairs(
     births = torch.arange(filt.n, dtype=torch.int32, device=device)
     result = [SimplexPairs(births[:, None], torch.from_numpy(deaths).to(device))]
     if max_dim >= 1:
-        from flash_ph.reduce_h1_gpu import h1_simplex_pairs
+        from flash_ph.cpu_h1_pairs import h1_simplex_pairs
 
         result.append(h1_simplex_pairs(filt, mst_idx))
     if max_dim == 2:
@@ -283,9 +283,9 @@ def rips_apparent_pairs(
         with torch.cuda.device(device):
             return result + higher_apparent_pairs(filt, max_dim)
     if max_dim >= 1:
-        from flash_ph.reduce_h1_gpu import _h1_apparent_pairs
+        from flash_ph.cpu_h1_pairs import h1_apparent_pairs
 
-        result.append(_h1_apparent_pairs(filt))
+        result.append(h1_apparent_pairs(filt))
     if max_dim == 2:
         from flash_ph.cpu_reduction import h2_pairs
 

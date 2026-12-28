@@ -164,7 +164,7 @@ def test_pairs_skip_export_and_apparent_skips_reduction(monkeypatch):
     monkeypatch.setattr("flash_ph.cpu_reduction._reduce", no_basis)
     assert rips_persistence_pairs(pts, 1., 2)[2].birth_vertices.shape == (4, 3)
     monkeypatch.setattr("flash_ph.cpu_reduction._reduce", unexpected)
-    monkeypatch.setattr("flash_ph.reduce_h1_gpu._ranked_triangles", unexpected)
+    monkeypatch.setattr("flash_ph.cpu_h1_pairs._ranked_triangles", unexpected)
     assert rips_apparent_pairs(pts, 1., 2)[2].birth_vertices.shape == (4, 3)
 
 
